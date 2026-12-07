@@ -162,9 +162,11 @@ volatile bool g_clrc663_ready = false;
 volatile uint8_t g_clrc663_version = 0;
 volatile bool g_sd_mounted = false;
 volatile bool g_wifi_connected = false;
+volatile bool g_api_ok = false;
 volatile uint32_t g_attendance_total = 0;
 volatile bool g_bulk_sync_requested = false;
 volatile bool g_stm32_soft_reset_requested = false;
+volatile bool g_system_full_reset_requested = false;
 volatile uint32_t g_stm32_reset_tick = 0;
 
 wifi_info_t g_wifi_info = {
@@ -1161,6 +1163,9 @@ static uint8_t s_emp_cache_idx = 0;
  * (warm-up)
  */
 void Storage_WarmupCache(void) {
+  memset(s_emp_cache, 0, sizeof(s_emp_cache));
+  s_emp_cache_idx = 0;
+
   if (osMutexAcquire(sdioFatFsMutexHandle, 1000) != osOK)
     return;
 
@@ -1636,6 +1641,119 @@ bool Storage_SaveEmployee(const char *uid_str, const char *emp_name,
 }
 
 /**
+ * @brief  Menghapus data karyawan (UID) dari RAM Cache dan file USERS.CSV di MicroSD
+ *         jika saat sinkronisasi server mengonfirmasi user tidak ditemukan / dihapus / pindah tenant.
+ *         PENTING: File riwayat log absensi (ATT_YYYYMMDD.CSV & ATTEND.CSV) TIDAK disentuh dan tetap aman.
+ */
+bool Storage_DeleteEmployee(const char *uid_str) {
+  if (uid_str == NULL || strlen(uid_str) == 0)
+    return false;
+
+  /* 1. Hapus langsung dari Fast RAM Cache */
+  bool removed_ram = false;
+  for (int i = 0; i < EMP_CACHE_SIZE; i++) {
+    if (s_emp_cache[i].valid && strcasecmp(s_emp_cache[i].uid, uid_str) == 0) {
+      s_emp_cache[i].valid = false;
+      s_emp_cache[i].uid[0] = '\0';
+      s_emp_cache[i].name[0] = '\0';
+      s_emp_cache[i].pos[0] = '\0';
+      removed_ram = true;
+    }
+  }
+
+  /* 2. Hapus dari file fisik USERS.CSV di MicroSD tanpa menyentuh log absensi */
+  if (osMutexAcquire(sdioFatFsMutexHandle, 1000) != osOK)
+    return removed_ram;
+
+  if (!g_sd_mounted) {
+    if (f_mount(&SDFatFS, (TCHAR const *)SDPath, 0) == FR_OK) {
+      g_sd_mounted = true;
+    } else {
+      osMutexRelease(sdioFatFsMutexHandle);
+      return removed_ram;
+    }
+  }
+
+  FIL f_in, f_out;
+  if (f_open(&f_in, "USERS.CSV", FA_READ) != FR_OK) {
+    osMutexRelease(sdioFatFsMutexHandle);
+    return removed_ram;
+  }
+
+  bool found_in_file = false;
+  char line[128];
+  while (f_gets(line, sizeof(line), &f_in) != NULL) {
+    char tmp[128];
+    strncpy(tmp, line, sizeof(tmp) - 1);
+    tmp[sizeof(tmp) - 1] = '\0';
+    size_t l = strlen(tmp);
+    while (l > 0 && (tmp[l - 1] == '\r' || tmp[l - 1] == '\n' || tmp[l - 1] == ' ')) {
+      tmp[--l] = '\0';
+    }
+    if (l < 3 || strncasecmp(tmp, "UID,", 4) == 0)
+      continue;
+
+    char *comma = strchr(tmp, ',');
+    if (comma) *comma = '\0';
+    char *tok_uid = tmp;
+    while (*tok_uid == ' ') tok_uid++;
+    size_t ul = strlen(tok_uid);
+    while (ul > 0 && tok_uid[ul - 1] == ' ') tok_uid[--ul] = '\0';
+
+    if (strcasecmp(tok_uid, uid_str) == 0) {
+      found_in_file = true;
+      break;
+    }
+  }
+
+  bool removed_file = false;
+  if (found_in_file) {
+    f_lseek(&f_in, 0);
+    if (f_open(&f_out, "USERS.TMP", FA_CREATE_ALWAYS | FA_WRITE) == FR_OK) {
+      UINT bw;
+      while (f_gets(line, sizeof(line), &f_in) != NULL) {
+        char tmp[128];
+        strncpy(tmp, line, sizeof(tmp) - 1);
+        tmp[sizeof(tmp) - 1] = '\0';
+        size_t l = strlen(tmp);
+        while (l > 0 && (tmp[l - 1] == '\r' || tmp[l - 1] == '\n' || tmp[l - 1] == ' ')) {
+          tmp[--l] = '\0';
+        }
+
+        bool is_match = false;
+        if (l >= 3 && strncasecmp(tmp, "UID,", 4) != 0) {
+          char *comma = strchr(tmp, ',');
+          if (comma) *comma = '\0';
+          char *tok_uid = tmp;
+          while (*tok_uid == ' ') tok_uid++;
+          size_t ul = strlen(tok_uid);
+          while (ul > 0 && tok_uid[ul - 1] == ' ') tok_uid[--ul] = '\0';
+          if (strcasecmp(tok_uid, uid_str) == 0) {
+            is_match = true;
+          }
+        }
+
+        if (!is_match) {
+          f_write(&f_out, line, strlen(line), &bw);
+        }
+      }
+      f_sync(&f_out);
+      f_close(&f_out);
+      f_close(&f_in);
+      f_unlink("USERS.CSV");
+      f_rename("USERS.TMP", "USERS.CSV");
+      removed_file = true;
+      osMutexRelease(sdioFatFsMutexHandle);
+      return true;
+    }
+  }
+
+  f_close(&f_in);
+  osMutexRelease(sdioFatFsMutexHandle);
+  return (removed_ram || removed_file);
+}
+
+/**
  * @brief  Menghitung jumlah transaksi di antrean PENDING.CSV yang belum
  * tersinkron
  */
@@ -1905,6 +2023,16 @@ void Buzzer_TestDiagnostic(void) {
  * @brief  Jadwalkan Soft Reset STM32 secara aman (dieksekusi di luar callback LVGL pada StartGuiTask)
  */
 void Hardware_SoftResetSTM32(void) {
+  g_system_full_reset_requested = false;
+  g_stm32_reset_tick = HAL_GetTick();
+  g_stm32_soft_reset_requested = true;
+}
+
+/**
+ * @brief  Reset penuh seluruh perangkat absensi (STM32 + ESP32) untuk pemulihan mandiri user
+ */
+void Hardware_ResetAll(void) {
+  g_system_full_reset_requested = true;
   g_stm32_reset_tick = HAL_GetTick();
   g_stm32_soft_reset_requested = true;
 }
@@ -1914,6 +2042,7 @@ void Hardware_SoftResetSTM32(void) {
  */
 void Hardware_SoftResetESP32(void) {
   g_wifi_connected = false;
+  g_api_ok = false;
   strncpy(g_wifi_info.status, "REBOOTING", sizeof(g_wifi_info.status) - 1);
   g_wifi_info.status[sizeof(g_wifi_info.status) - 1] = '\0';
   strncpy(g_wifi_info.ssid, "-", sizeof(g_wifi_info.ssid) - 1);
@@ -2478,8 +2607,9 @@ void StartGuiTask(void *argument) {
         }
         osMutexRelease(sdioFatFsMutexHandle);
       }
-      /* Minta ESP32 melakukan Hardware Reset STM32 via pin NRST (Open-Drain) */
-      const char *rst_cmd = "CMD:RESET_STM32\n";
+      /* Minta ESP32 melakukan Hardware Reset STM32 (atau Reset All STM32+ESP32) via pin NRST */
+      const char *rst_cmd = g_system_full_reset_requested ? "CMD:RESET_ALL\n" : "CMD:RESET_STM32\n";
+      g_system_full_reset_requested = false;
       HAL_UART_Transmit(&huart1, (uint8_t *)rst_cmd, strlen(rst_cmd), 100);
       osDelay(300);
       /* Fallback: jika ESP32 tidak terhubung/tidak merespons, eksekusi software reset langsung */
@@ -2611,7 +2741,7 @@ void StartGuiTask(void *argument) {
         HAL_RTC_GetTime(&hrtc, &sTime, RTC_FORMAT_BIN);
         HAL_RTC_GetDate(&hrtc, &sDate, RTC_FORMAT_BIN);
         GUI_Attendance_UpdateClock(&sTime, &sDate);
-        GUI_Attendance_UpdateBadges(g_clrc663_ready, g_wifi_connected,
+        GUI_Attendance_UpdateBadges(g_clrc663_ready, g_wifi_connected, g_api_ok,
                                     g_sd_mounted);
       }
 
@@ -2657,6 +2787,15 @@ void StartEsp32Task(void *argument) {
                     strlen(init_sync.payload), 100);
   osDelay(50);
 
+  if (g_app_settings.api_url[0] != '\0') {
+    esp_tx_item_t init_api = {0};
+    snprintf(init_api.payload, sizeof(init_api.payload),
+             "CMD:SYNC_API_URL:%.95s\n", g_app_settings.api_url);
+    HAL_UART_Transmit(&huart1, (uint8_t *)init_api.payload,
+                      strlen(init_api.payload), 100);
+    osDelay(50);
+  }
+
   const char *cmd_wifi_status = "CMD:GET_WIFI_STATUS\n";
   HAL_UART_Transmit(&huart1, (uint8_t *)cmd_wifi_status,
                     strlen(cmd_wifi_status), 100);
@@ -2665,7 +2804,7 @@ void StartEsp32Task(void *argument) {
     Watchdog_CheckIn(WDT_TASK_ESP32);
     /* 1. Ambil data dari espTxQueue jika ada */
     esp_tx_item_t tx_item;
-    if (osMessageQueueGet(espTxQueueHandle, &tx_item, NULL, 30) == osOK) {
+    if (osMessageQueueGet(espTxQueueHandle, &tx_item, NULL, 10) == osOK) {
       /* Kirim ke ESP32-C6 via USART1 */
       HAL_UART_Transmit(&huart1, (uint8_t *)tx_item.payload,
                         strlen(tx_item.payload), 100);
@@ -2674,30 +2813,85 @@ void StartEsp32Task(void *argument) {
     /* 2. Proses pesan balasan serial dari ESP32-C6 (ACK / NTP / Verifikasi
      * Nama) */
     if (uart1_rx_ready) {
+      char rx_line[256];
+      taskENTER_CRITICAL();
+      strncpy(rx_line, uart1_rx_buf, sizeof(rx_line) - 1);
+      rx_line[sizeof(rx_line) - 1] = '\0';
       uart1_rx_ready = 0;
+      taskEXIT_CRITICAL();
 
-      if (strncmp(uart1_rx_buf, "TXN_OK:", 7) == 0) {
-        /* Realtime transaksi sukses dikirim ke server: hapus dari queue lokal
-         */
-        char *txn_uid = uart1_rx_buf + 7;
+      if (strncmp(rx_line, "TXN_OK:", 7) == 0 ||
+          strncmp(rx_line, "TXN_DEL:", 8) == 0) {
+        /* Transaksi sukses dikirim ke server atau ditolak permanen: hapus dari PENDING.CSV */
+        char *txn_uid = (strncmp(rx_line, "TXN_OK:", 7) == 0) ? (rx_line + 7) : (rx_line + 8);
         size_t l = strlen(txn_uid);
         while (l > 0 && (txn_uid[l - 1] == '\r' || txn_uid[l - 1] == '\n'))
           txn_uid[--l] = '\0';
         Storage_RemovePendingUid(txn_uid);
         GUI_Attendance_UpdatePendingCount(Storage_GetPendingCount());
-      } else if (strncmp(uart1_rx_buf, "BULK_ACK:", 9) == 0) {
-        /* Bulk transfer response: BULK_ACK:<accepted>|<rejected> */
-        int acc = 0, rej = 0;
-        if (sscanf(uart1_rx_buf + 9, "%d|%d", &acc, &rej) >= 1) {
-          if (acc > 0) {
+      } else if (strncmp(rx_line, "USER_DEL:", 9) == 0) {
+        /* User tidak ditemukan di server (dihapus / pindah tenant):
+           hapus dari USERS.CSV & RAM cache, namun tetap pertahankan log absensi sukses */
+        char *del_uid = rx_line + 9;
+        size_t l = strlen(del_uid);
+        while (l > 0 && (del_uid[l - 1] == '\r' || del_uid[l - 1] == '\n' || del_uid[l - 1] == ' '))
+          del_uid[--l] = '\0';
+        if (l > 0) {
+          if (Storage_DeleteEmployee(del_uid)) {
+            ui_event_t ui_evt = {0};
+            ui_evt.type = UI_EVENT_USER_DELETED;
+            ui_evt.status = 1;
+            strncpy(ui_evt.extra, del_uid, sizeof(ui_evt.extra) - 1);
+            osMessageQueuePut(uiEventQueueHandle, &ui_evt, 0, 10);
+          }
+        }
+      } else if (strncmp(rx_line, "API:OK", 6) == 0) {
+        g_api_ok = true;
+        ui_event_t ui_evt = {0};
+        ui_evt.type = UI_EVENT_API_STATUS;
+        ui_evt.status = 1;
+        osMessageQueuePut(uiEventQueueHandle, &ui_evt, 0, 10);
+      } else if (strncmp(rx_line, "API:FAIL", 8) == 0) {
+        g_api_ok = false;
+        ui_event_t ui_evt = {0};
+        ui_evt.type = UI_EVENT_API_STATUS;
+        ui_evt.status = 0;
+        osMessageQueuePut(uiEventQueueHandle, &ui_evt, 0, 10);
+      } else if (strncmp(rx_line, "API_CHECK:", 10) == 0) {
+        char *p = rx_line + 10;
+        char *nl = strpbrk(p, "\r\n");
+        if (nl) *nl = '\0';
+        bool is_ok = (strncmp(p, "OK", 2) == 0);
+        g_api_ok = is_ok;
+        char *bar = strchr(p, '|');
+        const char *detail = bar ? (bar + 1) : (is_ok ? "API OK" : "API Gagal");
+        ui_event_t ui_evt = {0};
+        ui_evt.type = UI_EVENT_API_STATUS;
+        ui_evt.status = is_ok ? 2 : 3; /* 2=OK + detail feedback, 3=FAIL + detail feedback */
+        strncpy(ui_evt.extra, detail, sizeof(ui_evt.extra) - 1);
+        osMessageQueuePut(uiEventQueueHandle, &ui_evt, 0, 10);
+      } else if (strncmp(rx_line, "API_URL_SYNC:", 13) == 0) {
+        char *url = rx_line + 13;
+        char *nl = strpbrk(url, "\r\n");
+        if (nl) *nl = '\0';
+        if (strlen(url) > 0 && (strncmp(url, "http://", 7) == 0 || strncmp(url, "https://", 8) == 0)) {
+          strncpy(g_app_settings.api_url, url, sizeof(g_app_settings.api_url) - 1);
+          g_app_settings.api_url[sizeof(g_app_settings.api_url) - 1] = '\0';
+          App_Settings_Save(&g_app_settings);
+        }
+      } else if (strncmp(rx_line, "BULK_ACK:", 9) == 0) {
+        /* Bulk transfer response: BULK_ACK:<accepted>|<rejected>[|<per_item>] */
+        int acc = 0, rej = 0, per_item = 0;
+        if (sscanf(rx_line + 9, "%d|%d|%d", &acc, &rej, &per_item) >= 1) {
+          if (per_item == 0 && acc > 0) {
             Storage_RemovePendingBatch((uint32_t)acc);
           }
           uint32_t rem_pending = Storage_GetPendingCount();
           GUI_Attendance_UpdatePendingCount(rem_pending);
 
-          /* Jika masih ada antrean yang tersisa dan batch ini berhasil,
+          /* Jika masih ada antrean yang tersisa dan batch ini memproses data,
            * lanjutkan kirim batch berikutnya sampai habis! */
-          if (rem_pending > 0 && acc > 0 && rej == 0 && g_wifi_connected) {
+          if (rem_pending > 0 && (acc > 0 || per_item != 0) && rej == 0 && g_wifi_connected) {
             g_bulk_sync_requested = true;
           } else {
             ui_event_t ui_evt = {0};
@@ -2716,7 +2910,7 @@ void StartEsp32Task(void *argument) {
                        "Sebagian: %d sukses, %d ditolak", acc, rej);
             } else if (rej > 0) {
               snprintf(ui_evt.extra, sizeof(ui_evt.extra),
-                       "Gagal: %d data ditolak server!", rej);
+                       "Selesai: %d data ditolak server!", rej);
             } else {
               snprintf(ui_evt.extra, sizeof(ui_evt.extra),
                        "Gagal terhubung ke backend!");
@@ -2724,8 +2918,8 @@ void StartEsp32Task(void *argument) {
             osMessageQueuePut(uiEventQueueHandle, &ui_evt, 0, 10);
           }
         }
-      } else if (strncmp(uart1_rx_buf, "BULK_ERR:", 9) == 0) {
-        char *msg = uart1_rx_buf + 9;
+      } else if (strncmp(rx_line, "BULK_ERR:", 9) == 0) {
+        char *msg = rx_line + 9;
         size_t l = strlen(msg);
         while (l > 0 && (msg[l - 1] == '\r' || msg[l - 1] == '\n'))
           msg[--l] = '\0';
@@ -2734,9 +2928,9 @@ void StartEsp32Task(void *argument) {
         ui_evt.status = 0;
         snprintf(ui_evt.extra, sizeof(ui_evt.extra), "Gagal: %.40s", msg);
         osMessageQueuePut(uiEventQueueHandle, &ui_evt, 0, 10);
-      } else if (strncmp(uart1_rx_buf, "REG_OK:", 7) == 0) {
+      } else if (strncmp(rx_line, "REG_OK:", 7) == 0) {
         /* Balasan pendaftaran device berhasil dari server via ESP32 */
-        char *msg = uart1_rx_buf + 7;
+        char *msg = rx_line + 7;
         size_t l = strlen(msg);
         while (l > 0 && (msg[l - 1] == '\r' || msg[l - 1] == '\n'))
           msg[--l] = '\0';
@@ -2745,9 +2939,9 @@ void StartEsp32Task(void *argument) {
         ui_evt.status = 1;
         strncpy(ui_evt.extra, msg, sizeof(ui_evt.extra) - 1);
         osMessageQueuePut(uiEventQueueHandle, &ui_evt, 0, 10);
-      } else if (strncmp(uart1_rx_buf, "REG_ERR:", 8) == 0) {
+      } else if (strncmp(rx_line, "REG_ERR:", 8) == 0) {
         /* Balasan pendaftaran device gagal dari server via ESP32 */
-        char *msg = uart1_rx_buf + 8;
+        char *msg = rx_line + 8;
         size_t l = strlen(msg);
         while (l > 0 && (msg[l - 1] == '\r' || msg[l - 1] == '\n'))
           msg[--l] = '\0';
@@ -2756,9 +2950,9 @@ void StartEsp32Task(void *argument) {
         ui_evt.status = 0;
         strncpy(ui_evt.extra, msg, sizeof(ui_evt.extra) - 1);
         osMessageQueuePut(uiEventQueueHandle, &ui_evt, 0, 10);
-      } else if (strncmp(uart1_rx_buf, "GRANTED:", 8) == 0) {
+      } else if (strncmp(rx_line, "GRANTED:", 8) == 0) {
         /* Format: GRANTED:<UID>|<NAMA>|<DEPARTEMEN> */
-        char *data = uart1_rx_buf + 8;
+        char *data = rx_line + 8;
         char *nl = strpbrk(data, "\r\n");
         if (nl)
           *nl = '\0';
@@ -2875,14 +3069,14 @@ void StartEsp32Task(void *argument) {
           osMutexRelease(sdioFatFsMutexHandle);
         }
 
-      } else if (strncmp(uart1_rx_buf, "DENIED:", 7) == 0 ||
-                 strncmp(uart1_rx_buf, "TXN_ERR:", 8) == 0) {
+      } else if (strncmp(rx_line, "DENIED:", 7) == 0 ||
+                 strncmp(rx_line, "TXN_ERR:", 8) == 0) {
         /* Format: DENIED:<REASON> atau TXN_ERR:<TXN_UID>|<REASON> */
         char *data = NULL;
-        if (strncmp(uart1_rx_buf, "DENIED:", 7) == 0) {
-          data = uart1_rx_buf + 7;
+        if (strncmp(rx_line, "DENIED:", 7) == 0) {
+          data = rx_line + 7;
         } else {
-          char *p = uart1_rx_buf + 8;
+          char *p = rx_line + 8;
           char *bar = strchr(p, '|');
           data = bar ? bar + 1 : p;
         }
@@ -2908,18 +3102,18 @@ void StartEsp32Task(void *argument) {
                   sizeof(ui_evt.extra) - 1);
         }
         osMessageQueuePut(uiEventQueueHandle, &ui_evt, 0, 10);
-      } else if (strncmp(uart1_rx_buf, "TIME:", 5) == 0) {
+      } else if (strncmp(rx_line, "TIME:", 5) == 0) {
         /* Sinkronisasi Waktu NTP dari ESP32 */
         int h = 0, m = 0, s = 0, d = 0, mo = 0, y = 0;
         bool parsed = false;
 
-        if (sscanf(uart1_rx_buf + 5, "%d-%d-%d %d:%d:%d", &y, &mo, &d, &h, &m,
+        if (sscanf(rx_line + 5, "%d-%d-%d %d:%d:%d", &y, &mo, &d, &h, &m,
                    &s) == 6) {
           parsed = true;
-        } else if (sscanf(uart1_rx_buf + 5, "%d-%d-%dT%d:%d:%d", &y, &mo, &d,
+        } else if (sscanf(rx_line + 5, "%d-%d-%dT%d:%d:%d", &y, &mo, &d,
                           &h, &m, &s) == 6) {
           parsed = true;
-        } else if (sscanf(uart1_rx_buf + 5, "%d:%d:%d-%d/%d/%d", &h, &m, &s, &d,
+        } else if (sscanf(rx_line + 5, "%d:%d:%d-%d/%d/%d", &h, &m, &s, &d,
                           &mo, &y) == 6) {
           parsed = true;
         }
@@ -2948,17 +3142,17 @@ void StartEsp32Task(void *argument) {
                    s);
           osMessageQueuePut(uiEventQueueHandle, &ui_evt, 0, 10);
         }
-      } else if (strncmp(uart1_rx_buf, "TIME_ERR:", 9) == 0) {
+      } else if (strncmp(rx_line, "TIME_ERR:", 9) == 0) {
         ui_event_t ui_evt = {0};
         ui_evt.type = UI_EVENT_NTP_FAILED;
         ui_evt.status = 0;
-        char *err_str = uart1_rx_buf + 9;
+        char *err_str = rx_line + 9;
         size_t l = strlen(err_str);
         while (l > 0 && (err_str[l - 1] == '\r' || err_str[l - 1] == '\n'))
           err_str[--l] = '\0';
         strncpy(ui_evt.extra, err_str, sizeof(ui_evt.extra) - 1);
         osMessageQueuePut(uiEventQueueHandle, &ui_evt, 0, 10);
-      } else if (strncmp(uart1_rx_buf, "WIFI:OK", 7) == 0) {
+      } else if (strncmp(rx_line, "WIFI:OK", 7) == 0) {
         g_wifi_connected = true;
         strncpy(g_wifi_info.status, "CONNECTED", sizeof(g_wifi_info.status) - 1);
         ui_event_t ui_evt = {0};
@@ -2969,8 +3163,9 @@ void StartEsp32Task(void *argument) {
         esp_tx_item_t sync_cmd = {0};
         snprintf(sync_cmd.payload, sizeof(sync_cmd.payload), "CMD:SYNC_TIME\n");
         osMessageQueuePut(espTxQueueHandle, &sync_cmd, 0, 10);
-      } else if (strncmp(uart1_rx_buf, "WIFI:FAIL", 9) == 0) {
+      } else if (strncmp(rx_line, "WIFI:FAIL", 9) == 0) {
         g_wifi_connected = false;
+        g_api_ok = false;
         strncpy(g_wifi_info.status, "DISCONNECTED", sizeof(g_wifi_info.status) - 1);
         g_wifi_info.status[sizeof(g_wifi_info.status) - 1] = '\0';
         strncpy(g_wifi_info.ssid, "-", sizeof(g_wifi_info.ssid) - 1);
@@ -2982,8 +3177,9 @@ void StartEsp32Task(void *argument) {
         ui_evt.type = UI_EVENT_WIFI_STATUS;
         ui_evt.status = 0;
         osMessageQueuePut(uiEventQueueHandle, &ui_evt, 0, 10);
-      } else if (strncmp(uart1_rx_buf, "ESP_READY", 9) == 0) {
-        /* ESP32 baru selesai booting / soft reset: kirim ulang identitas & minta status Wi-Fi */
+      } else if (strncmp(rx_line, "ESP_READY", 9) == 0) {
+        /* ESP32 baru selesai booting / soft reset: kirim ulang identitas, URL API & minta status Wi-Fi */
+        g_api_ok = false;
         esp_tx_item_t dev_cmd = {0};
         snprintf(dev_cmd.payload, sizeof(dev_cmd.payload), "CMD:SET_DEVICE:%s|%s\n",
                  g_app_settings.device_code, g_app_settings.device_name);
@@ -2993,6 +3189,13 @@ void StartEsp32Task(void *argument) {
         snprintf(sync_cmd.payload, sizeof(sync_cmd.payload), "CMD:SET_SYNC_MODE:%d\n",
                  (int)g_app_settings.sync_mode);
         osMessageQueuePut(espTxQueueHandle, &sync_cmd, 0, 20);
+
+        if (g_app_settings.api_url[0] != '\0') {
+          esp_tx_item_t api_cmd = {0};
+          snprintf(api_cmd.payload, sizeof(api_cmd.payload), "CMD:SYNC_API_URL:%.95s\n",
+                   g_app_settings.api_url);
+          osMessageQueuePut(espTxQueueHandle, &api_cmd, 0, 20);
+        }
 
         esp_tx_item_t wifi_cmd = {0};
         snprintf(wifi_cmd.payload, sizeof(wifi_cmd.payload), "CMD:GET_WIFI_STATUS\n");
@@ -3006,11 +3209,12 @@ void StartEsp32Task(void *argument) {
         ui_evt.status = 0;
         strncpy(ui_evt.extra, "ESP_READY", sizeof(ui_evt.extra) - 1);
         osMessageQueuePut(uiEventQueueHandle, &ui_evt, 0, 10);
-      } else if (strncmp(uart1_rx_buf, "WIFI_SAVED", 10) == 0 ||
-                 strncmp(uart1_rx_buf, "ESP_REBOOTING", 13) == 0) {
+      } else if (strncmp(rx_line, "WIFI_SAVED", 10) == 0 ||
+                 strncmp(rx_line, "ESP_REBOOTING", 13) == 0) {
         g_wifi_connected = false;
+        g_api_ok = false;
         strncpy(g_wifi_info.status,
-                (strncmp(uart1_rx_buf, "ESP_REBOOTING", 13) == 0) ? "REBOOTING" : "CONNECTING",
+                (strncmp(rx_line, "ESP_REBOOTING", 13) == 0) ? "REBOOTING" : "CONNECTING",
                 sizeof(g_wifi_info.status) - 1);
         g_wifi_info.status[sizeof(g_wifi_info.status) - 1] = '\0';
         strncpy(g_wifi_info.ssid, "-", sizeof(g_wifi_info.ssid) - 1);
@@ -3022,9 +3226,9 @@ void StartEsp32Task(void *argument) {
         ui_evt.type = UI_EVENT_WIFI_STATUS;
         ui_evt.status = 0;
         osMessageQueuePut(uiEventQueueHandle, &ui_evt, 0, 10);
-      } else if (strncmp(uart1_rx_buf, "WIFI_INFO:", 10) == 0) {
+      } else if (strncmp(rx_line, "WIFI_INFO:", 10) == 0) {
         /* Format: WIFI_INFO:<STATUS>|<SSID>|<IP>|<RSSI>|<PROTO>|<MAC> */
-        char *data = uart1_rx_buf + 10;
+        char *data = rx_line + 10;
         char *nl = strpbrk(data, "\r\n");
         if (nl) *nl = '\0';
 
@@ -3070,9 +3274,9 @@ void StartEsp32Task(void *argument) {
         ui_evt.type = UI_EVENT_WIFI_STATUS;
         ui_evt.status = info_connected ? 1 : 0;
         osMessageQueuePut(uiEventQueueHandle, &ui_evt, 0, 10);
-      } else if (strncmp(uart1_rx_buf, "AP_ACTIVE:", 10) == 0) {
+      } else if (strncmp(rx_line, "AP_ACTIVE:", 10) == 0) {
         /* Format: AP_ACTIVE:<SSID>|<PASS>|<IP> */
-        char *data = uart1_rx_buf + 10;
+        char *data = rx_line + 10;
         char *nl = strpbrk(data, "\r\n");
         if (nl) *nl = '\0';
         char *ssid = strtok(data, "|");
@@ -3081,22 +3285,22 @@ void StartEsp32Task(void *argument) {
         GUI_Attendance_ShowOTAModal(true, ssid ? ssid : "ABSENSI-OTA-GATE",
                                     pass ? pass : "12345678",
                                     ip ? ip : "192.168.4.1");
-      } else if (strncmp(uart1_rx_buf, "STA_ACTIVE", 10) == 0) {
+      } else if (strncmp(rx_line, "STA_ACTIVE", 10) == 0) {
         GUI_Attendance_ShowOTAModal(false, NULL, NULL, NULL);
-      } else if (strncmp(uart1_rx_buf, "OTA_PROGRESS:", 13) == 0) {
+      } else if (strncmp(rx_line, "OTA_PROGRESS:", 13) == 0) {
         /* Format: OTA_PROGRESS:<PERCENT>|<MESSAGE> */
-        char *data = uart1_rx_buf + 13;
+        char *data = rx_line + 13;
         char *nl = strpbrk(data, "\r\n");
         if (nl) *nl = '\0';
         char *pct_str = strtok(data, "|");
         char *msg     = strtok(NULL, "|");
         int pct = pct_str ? atoi(pct_str) : 0;
         GUI_Attendance_UpdateOTAProgress(pct, msg ? msg : "Sedang memproses...");
-      } else if (strncmp(uart1_rx_buf, "OTA_STM32_START", 15) == 0) {
+      } else if (strncmp(rx_line, "OTA_STM32_START", 15) == 0) {
         /* ESP32 bersiap mem-flash STM32 via ROM Bootloader pin IO21/IO22 */
         GUI_Attendance_ShowSTM32FlashingWarning();
         osDelay(120); /* Beri waktu frame buffer terkirim ke GRAM ILI9488 sebelum NRST di-pull LOW */
-      } else if (strncmp(uart1_rx_buf, "CMD:GET_STM_STATS", 17) == 0) {
+      } else if (strncmp(rx_line, "CMD:GET_STM_STATS", 17) == 0) {
         /* Statistik Perangkat untuk Web Dashboard Mode AP */
         float stm_temp = Hardware_GetSTM32Temperature();
         uint32_t pend = Storage_GetPendingCount();
@@ -3107,7 +3311,7 @@ void StartEsp32Task(void *argument) {
                  stm_temp, g_clrc663_ready ? 1 : 0, (unsigned int)g_clrc663_version,
                  g_sd_mounted ? 1 : 0, (unsigned long)pend, (unsigned long)up_sec);
         HAL_UART_Transmit(&huart1, (uint8_t *)stats_msg, strlen(stats_msg), 200);
-      } else if (strncmp(uart1_rx_buf, "CMD:GET_ALL_CONFIG", 18) == 0) {
+      } else if (strncmp(rx_line, "CMD:GET_ALL_CONFIG", 18) == 0) {
         /* Ekspor semua konfigurasi Admin Settings ke Web Dashboard */
         char cfg_msg[256];
         snprintf(cfg_msg, sizeof(cfg_msg),
@@ -3122,9 +3326,9 @@ void StartEsp32Task(void *argument) {
                  (int)g_app_settings.lpcd_delta,
                  (int)g_app_settings.lpcd_interval_ms);
         HAL_UART_Transmit(&huart1, (uint8_t *)cfg_msg, strlen(cfg_msg), 200);
-      } else if (strncmp(uart1_rx_buf, "CMD:SET_ALL_CONFIG:", 19) == 0) {
+      } else if (strncmp(rx_line, "CMD:SET_ALL_CONFIG:", 19) == 0) {
         /* Simpan perubahan konfigurasi dari Web Dashboard ke STM32 Flash */
-        char *p = uart1_rx_buf + 19;
+        char *p = rx_line + 19;
         char *tok = strtok(p, "|");
         while (tok) {
           if (strncmp(tok, "DEV_CODE=", 9) == 0) {
@@ -3154,9 +3358,9 @@ void StartEsp32Task(void *argument) {
         }
         App_Settings_Save(&g_app_settings);
         HAL_UART_Transmit(&huart1, (uint8_t *)"CONFIG_SAVED\n", 13, 200);
-      } else if (strncmp(uart1_rx_buf, "CMD:READ_LOG:", 13) == 0) {
+      } else if (strncmp(rx_line, "CMD:READ_LOG:", 13) == 0) {
         /* Unduh / Pratinjau log harian untuk Web Dashboard */
-        char *fn = uart1_rx_buf + 13;
+        char *fn = rx_line + 13;
         char *nl = strpbrk(fn, "\r\n");
         if (nl) *nl = '\0';
         char target_fn[32];
@@ -3200,7 +3404,7 @@ void StartEsp32Task(void *argument) {
           }
           osMutexRelease(sdioFatFsMutexHandle);
         }
-      } else if (strncmp(uart1_rx_buf, "CMD:READ_USERS", 14) == 0) {
+      } else if (strncmp(rx_line, "CMD:READ_USERS", 14) == 0) {
         /* Unduh daftar karyawan USERS.CSV untuk Web Dashboard */
         if (osMutexAcquire(sdioFatFsMutexHandle, 500) == osOK) {
           if (g_sd_mounted) {
@@ -3228,7 +3432,7 @@ void StartEsp32Task(void *argument) {
           }
           osMutexRelease(sdioFatFsMutexHandle);
         }
-      } else if (strncmp(uart1_rx_buf, "CMD:USER_WRITE_START", 20) == 0) {
+      } else if (strncmp(rx_line, "CMD:USER_WRITE_START", 20) == 0) {
         /* Memulai penulisan file USERS.TMP untuk upload dari Web Dashboard */
         if (osMutexAcquire(sdioFatFsMutexHandle, 1000) == osOK) {
           f_unlink("USERS.TMP");
@@ -3240,15 +3444,15 @@ void StartEsp32Task(void *argument) {
             osMutexRelease(sdioFatFsMutexHandle);
           }
         }
-      } else if (strncmp(uart1_rx_buf, "CMD:USER_LINE:", 14) == 0) {
-        char *line = uart1_rx_buf + 14;
+      } else if (strncmp(rx_line, "CMD:USER_LINE:", 14) == 0) {
+        char *line = rx_line + 14;
         char *l_nl = strpbrk(line, "\r\n");
         if (l_nl) *l_nl = '\0';
         UINT bw;
         char out_buf[260];
         snprintf(out_buf, sizeof(out_buf), "%s\r\n", line);
         f_write(&s_users_tmp_file, out_buf, strlen(out_buf), &bw);
-      } else if (strncmp(uart1_rx_buf, "CMD:USER_WRITE_END", 18) == 0) {
+      } else if (strncmp(rx_line, "CMD:USER_WRITE_END", 18) == 0) {
         f_sync(&s_users_tmp_file);
         f_close(&s_users_tmp_file);
         f_unlink("USERS.CSV");
@@ -3262,7 +3466,7 @@ void StartEsp32Task(void *argument) {
       }
     }
 
-    osDelay(10);
+    osDelay(2);
   }
   /* USER CODE END StartEsp32Task */
 }

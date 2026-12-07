@@ -20,7 +20,10 @@ extern RTC_HandleTypeDef hrtc;
 extern TIM_HandleTypeDef htim3;
 extern osMessageQueueId_t espTxQueueHandle;
 extern volatile uint32_t g_attendance_total;
-extern bool g_wifi_connected;
+extern volatile bool g_wifi_connected;
+extern volatile bool g_api_ok;
+extern volatile bool g_clrc663_ready;
+extern volatile bool g_sd_mounted;
 
 /* Palet Warna Tema Gelap (Default) */
 #define COLOR_DARK_BG           0x0B1120  /* Deep Obsidian / Dark Slate */
@@ -55,20 +58,24 @@ static user_entry_t s_admin_users_cache[48];
 static char         s_admin_logs_cache[16][64];
 
 /* Objek Layar LVGL */
-static lv_obj_t * screen_main     = NULL;
-static lv_obj_t * screen_password = NULL;
-static lv_obj_t * screen_admin    = NULL;
+static lv_obj_t * screen_main        = NULL;
+static lv_obj_t * screen_password    = NULL;
+static lv_obj_t * screen_admin       = NULL; /* Pengaturan Device (PIN 1234) */
+static lv_obj_t * screen_super_admin = NULL; /* Pengaturan Super Admin (PIN 2001) */
+static lv_obj_t * s_ota_return_screen = NULL;
 
 /* Widgets Layar Utama (screen_main) */
 static lv_obj_t * header_main         = NULL;
-static lv_obj_t * lbl_header_title    = NULL;
 static lv_obj_t * badge_rfid          = NULL;
 static lv_obj_t * lbl_badge_rfid      = NULL;
 static lv_obj_t * badge_wifi          = NULL;
 static lv_obj_t * lbl_badge_wifi      = NULL;
+static lv_obj_t * badge_api           = NULL;
+static lv_obj_t * lbl_badge_api       = NULL;
 static lv_obj_t * badge_sd            = NULL;
 static lv_obj_t * lbl_badge_sd        = NULL;
 static lv_obj_t * lbl_clock_main      = NULL;
+static lv_obj_t * lbl_clock_tz        = NULL;
 
 static lv_obj_t * card_hero           = NULL;
 static lv_obj_t * lbl_hero_title      = NULL;
@@ -81,17 +88,17 @@ static lv_obj_t * box_status          = NULL;
 static lv_obj_t * lbl_status          = NULL;
 
 static lv_obj_t * card_summary        = NULL;
-static lv_obj_t * lbl_sum_title       = NULL;
-static lv_obj_t * btn_attend_modes[ATTEND_MODE_MAX] = {0};
-static lv_obj_t * lbl_attend_modes[ATTEND_MODE_MAX] = {0};
-static lv_obj_t * div_summary_line   = NULL;
-static lv_obj_t * lbl_date_title      = NULL;
+static lv_obj_t * div_summary_line    = NULL;
 static lv_obj_t * lbl_date_val        = NULL;
+static lv_obj_t * lbl_device_title    = NULL;
+static lv_obj_t * lbl_device_name_main = NULL;
+static lv_obj_t * lbl_main_issue      = NULL;
+static lv_obj_t * btn_main_reset      = NULL;
+static lv_obj_t * lbl_main_reset      = NULL;
 static lv_obj_t * corner_hint_dot     = NULL;
 
-/* Variable Mode Presensi (Default: MASUK) */
+/* Variable Mode Presensi (Diatur oleh Server -> Default AUTO/MASUK) */
 volatile attend_mode_t g_current_attend_mode = ATTEND_MODE_MASUK;
-static uint32_t s_mode_select_tick = 0;
 
 /* Widgets Layar Password (screen_password) */
 static lv_obj_t * box_pin_container   = NULL;
@@ -120,7 +127,33 @@ static lv_obj_t * tab_data            = NULL;
 static lv_obj_t * tab_diagnostik      = NULL;
 static lv_obj_t * tab_info            = NULL;
 
-/* Tab 1: Sistem & Identitas */
+/* Widgets Layar Super Admin (screen_super_admin) */
+static lv_obj_t * header_super        = NULL;
+static lv_obj_t * btn_super_back      = NULL;
+static lv_obj_t * lbl_super_back      = NULL;
+static lv_obj_t * lbl_super_title     = NULL;
+static lv_obj_t * lbl_super_clock     = NULL;
+static lv_obj_t * tabview_super       = NULL;
+static lv_obj_t * tab_super_api       = NULL;
+static lv_obj_t * tab_super_identitas = NULL;
+static lv_obj_t * tab_super_ota       = NULL;
+
+/* Super Admin Tab 1: Konfigurasi Alamat API */
+static lv_obj_t * card_super_api      = NULL;
+static lv_obj_t * lbl_sec_api_t       = NULL;
+static lv_obj_t * lbl_super_api_status = NULL;
+static lv_obj_t * lbl_api_url_t       = NULL;
+static lv_obj_t * ta_api_url          = NULL;
+static lv_obj_t * lbl_api_hint        = NULL;
+static lv_obj_t * btn_save_api        = NULL;
+static lv_obj_t * lbl_save_api_btn    = NULL;
+static lv_obj_t * btn_test_api        = NULL;
+static lv_obj_t * lbl_test_api_btn    = NULL;
+static lv_obj_t * btn_default_api     = NULL;
+static lv_obj_t * lbl_default_api_btn = NULL;
+static lv_obj_t * lbl_api_feedback    = NULL;
+
+/* Super Admin Tab 2: Identitas Perangkat & Keamanan PIN */
 static lv_obj_t * card_sistem_dev     = NULL;
 static lv_obj_t * lbl_sec_dev_t       = NULL;
 static lv_obj_t * lbl_dev_code_t      = NULL;
@@ -129,6 +162,8 @@ static lv_obj_t * lbl_dev_name_t      = NULL;
 static lv_obj_t * ta_device_name      = NULL;
 static lv_obj_t * lbl_admin_pin_t     = NULL;
 static lv_obj_t * ta_admin_pin        = NULL;
+static lv_obj_t * lbl_super_pin_t     = NULL;
+static lv_obj_t * ta_super_pin        = NULL;
 static lv_obj_t * btn_save_device     = NULL;
 static lv_obj_t * lbl_save_dev_btn    = NULL;
 static lv_obj_t * lbl_device_feedback = NULL;
@@ -268,6 +303,7 @@ static lv_obj_t * lbl_info_sys_sec    = NULL;
 static lv_obj_t * lbl_info_fw_ver     = NULL;
 static lv_obj_t * lbl_info_mcu_info   = NULL;
 static lv_obj_t * lbl_info_mem_info   = NULL;
+static lv_obj_t * lbl_info_api_info   = NULL;
 
 /* Warning & Info Modal Popups */
 static lv_obj_t * modal_sd_warning    = NULL;
@@ -293,12 +329,19 @@ static uint32_t g_current_brightness_val = 75;
 static void build_screen_main(void);
 static void build_screen_password(void);
 static void build_screen_admin(void);
+static void build_screen_super_admin(void);
 static void build_screen_ota(void);
+static void btn_main_reset_cb(lv_event_t * e);
+static void btn_super_back_cb(lv_event_t * e);
+static void btn_save_api_cb(lv_event_t * e);
+static void btn_test_api_cb(lv_event_t * e);
+static void btn_default_api_cb(lv_event_t * e);
 static void btn_rotation_toggle_cb(lv_event_t * e);
 static void btn_start_ota_ap_cb(lv_event_t * e);
 static void btn_exit_ota_cb(lv_event_t * e);
 static void apply_theme(bool is_dark);
 static void update_admin_tab_styles(bool is_dark);
+static void update_super_tab_styles(bool is_dark);
 static void revert_standby_cb(lv_timer_t * t);
 static void pwd_err_timeout_cb(lv_timer_t * t);
 static void ntp_timeout_cb(lv_timer_t * t);
@@ -327,9 +370,7 @@ static void btn_refresh_users_cb(lv_event_t * e);
 static void btn_refresh_info_cb(lv_event_t * e);
 static void btn_data_switch_cb(lv_event_t * e);
 static void dropdown_antipassback_cb(lv_event_t * e);
-static void btn_attend_mode_cb(lv_event_t * e);
 static void tabview_admin_change_cb(lv_event_t * e);
-static void update_attend_mode_buttons_ui(void);
 
 /* Diagnostic Callbacks */
 static void btn_diag_beep_cb(lv_event_t * e);
@@ -342,7 +383,29 @@ static void btn_diag_all_cb(lv_event_t * e);
 /* ========================================================================== */
 /*                PERSISTENT CONFIGURATION (STM32 FLASH SECTOR 11)            */
 /* ========================================================================== */
+_Static_assert((sizeof(app_settings_t) % 4) == 0, "app_settings_t must be 4-byte aligned");
 app_settings_t g_app_settings = {0};
+
+typedef struct {
+    uint32_t magic;
+    uint16_t version;
+    uint16_t checksum;
+    uint8_t  brightness;
+    uint8_t  theme_mode;
+    uint16_t screen_timeout_sec;
+    char     wifi_ssid[34];
+    char     wifi_pass[66];
+    char     server_ip[16];
+    char     device_code[24];
+    char     device_name[32];
+    char     admin_pin[10];
+    uint8_t  sync_mode;
+    uint8_t  lpcd_delta;
+    uint16_t lpcd_interval_ms;
+    uint8_t  screen_rotation;
+    uint16_t antipassback_sec;
+    uint8_t  reserved[55];
+} app_settings_v2_t;
 
 uint32_t App_Settings_GetUniqueDeviceId32(void)
 {
@@ -377,7 +440,9 @@ void App_Settings_ResetDefaults(app_settings_t *s)
     snprintf(s->device_code, sizeof(s->device_code), "GATE-%08lX", (unsigned long)dev_id);
     snprintf(s->device_name, sizeof(s->device_name), "Gate %08lX", (unsigned long)dev_id);
 
-    strncpy(s->admin_pin, "1234", sizeof(s->admin_pin) - 1);
+    strncpy(s->admin_pin, DEFAULT_DEVICE_PIN, sizeof(s->admin_pin) - 1);
+    strncpy(s->super_admin_pin, DEFAULT_SUPER_ADMIN_PIN, sizeof(s->super_admin_pin) - 1);
+    strncpy(s->api_url, DEFAULT_API_BASE_URL, sizeof(s->api_url) - 1);
     s->sync_mode          = SYNC_MODE_REALTIME;
     s->lpcd_delta         = 3;   /* Default: 3 (Sensitivitas Optimal) */
     s->lpcd_interval_ms   = 300; /* Default: 300 ms */
@@ -393,7 +458,7 @@ bool App_Settings_Load(app_settings_t *out)
     }
 
     if (flash_cfg->version == 1) {
-        /* Upgrade dari versi 1 ke versi 2 */
+        /* Upgrade dari versi 1 ke versi 3 */
         App_Settings_ResetDefaults(out);
         out->brightness = flash_cfg->brightness;
         out->theme_mode = flash_cfg->theme_mode;
@@ -402,6 +467,28 @@ bool App_Settings_Load(app_settings_t *out)
         strncpy(out->wifi_pass, flash_cfg->wifi_pass, sizeof(out->wifi_pass) - 1);
         strncpy(out->server_ip, flash_cfg->server_ip, sizeof(out->server_ip) - 1);
         out->antipassback_sec = 60;
+        App_Settings_Save(out);
+        return true;
+    }
+
+    if (flash_cfg->version == 2) {
+        /* Upgrade dari versi 2 ke versi 3 (pertahankan semua konfigurasi lama) */
+        const app_settings_v2_t *v2 = (const app_settings_v2_t *)SETTINGS_FLASH_ADDR;
+        App_Settings_ResetDefaults(out);
+        out->brightness = v2->brightness;
+        out->theme_mode = v2->theme_mode;
+        out->screen_timeout_sec = v2->screen_timeout_sec;
+        strncpy(out->wifi_ssid, v2->wifi_ssid, sizeof(out->wifi_ssid) - 1);
+        strncpy(out->wifi_pass, v2->wifi_pass, sizeof(out->wifi_pass) - 1);
+        strncpy(out->server_ip, v2->server_ip, sizeof(out->server_ip) - 1);
+        if (v2->device_code[0] != '\0') strncpy(out->device_code, v2->device_code, sizeof(out->device_code) - 1);
+        if (v2->device_name[0] != '\0') strncpy(out->device_name, v2->device_name, sizeof(out->device_name) - 1);
+        if (v2->admin_pin[0] != '\0')   strncpy(out->admin_pin, v2->admin_pin, sizeof(out->admin_pin) - 1);
+        out->sync_mode = v2->sync_mode;
+        out->lpcd_delta = (v2->lpcd_delta >= 1 && v2->lpcd_delta <= 10) ? v2->lpcd_delta : 3;
+        out->lpcd_interval_ms = (v2->lpcd_interval_ms >= 100 && v2->lpcd_interval_ms <= 2000) ? v2->lpcd_interval_ms : 300;
+        out->screen_rotation = (v2->screen_rotation <= 1) ? v2->screen_rotation : 0;
+        out->antipassback_sec = (v2->antipassback_sec <= 600) ? v2->antipassback_sec : 60;
         App_Settings_Save(out);
         return true;
     }
@@ -441,7 +528,12 @@ bool App_Settings_Load(app_settings_t *out)
         App_Settings_Save(out);
     }
 
-    if (out->admin_pin[0] == '\0') strncpy(out->admin_pin, "1234", sizeof(out->admin_pin) - 1);
+    if (out->admin_pin[0] == '\0') strncpy(out->admin_pin, DEFAULT_DEVICE_PIN, sizeof(out->admin_pin) - 1);
+    if (out->super_admin_pin[0] == '\0') strncpy(out->super_admin_pin, DEFAULT_SUPER_ADMIN_PIN, sizeof(out->super_admin_pin) - 1);
+    if (out->api_url[0] == '\0' ||
+        (strncmp(out->api_url, "http://", 7) != 0 && strncmp(out->api_url, "https://", 8) != 0)) {
+        strncpy(out->api_url, DEFAULT_API_BASE_URL, sizeof(out->api_url) - 1);
+    }
     if (out->lpcd_delta < 1 || out->lpcd_delta > 10) out->lpcd_delta = 3;
     if (out->lpcd_interval_ms < 100 || out->lpcd_interval_ms > 2000) out->lpcd_interval_ms = 300;
     if (out->screen_rotation > 1) out->screen_rotation = 0;
@@ -575,6 +667,7 @@ void GUI_Attendance_Init(void)
     build_screen_main();
     build_screen_password();
     build_screen_admin();
+    build_screen_super_admin();
     build_screen_ota();
 
     /* Pulihkan nilai widget di menu admin sesuai konfigurasi tersimpan */
@@ -616,6 +709,12 @@ void GUI_Attendance_Init(void)
     if (ta_admin_pin && strlen(g_app_settings.admin_pin) > 0) {
         lv_textarea_set_text(ta_admin_pin, g_app_settings.admin_pin);
     }
+    if (ta_super_pin && strlen(g_app_settings.super_admin_pin) > 0) {
+        lv_textarea_set_text(ta_super_pin, g_app_settings.super_admin_pin);
+    }
+    if (ta_api_url && strlen(g_app_settings.api_url) > 0) {
+        lv_textarea_set_text(ta_api_url, g_app_settings.api_url);
+    }
     if (dropdown_sync_mode) {
         lv_dropdown_set_selected(dropdown_sync_mode, g_app_settings.sync_mode);
     }
@@ -634,7 +733,7 @@ void GUI_Attendance_Init(void)
 }
 
 /**
-  * @brief  Membangun Layar Utama (Layar Absensi Bersih & Modern)
+  * @brief  Membangun Layar Utama (Tampilan Depan Sederhana: Status Atas + Tap Kartu + Waktu/Tanggal/Nama Device/Reset Mandiri)
   */
 static void build_screen_main(void)
 {
@@ -643,7 +742,7 @@ static void build_screen_main(void)
     lv_obj_set_style_bg_opa(screen_main, LV_OPA_COVER, 0);
     lv_obj_remove_flag(screen_main, LV_OBJ_FLAG_SCROLLABLE);
 
-    /* 1. HEADER BAR (y: 0, h: 38, w: 480) */
+    /* 1. HEADER BAR (y: 0, h: 38, w: 480) - Tanpa Nama Device di Kiri Atas, 4 Badge: RFID, WIFI, API, SD */
     header_main = lv_obj_create(screen_main);
     lv_obj_set_pos(header_main, 0, 0);
     lv_obj_set_size(header_main, 480, 38);
@@ -656,21 +755,10 @@ static void build_screen_main(void)
     lv_obj_set_style_pad_all(header_main, 4, 0);
     lv_obj_remove_flag(header_main, LV_OBJ_FLAG_SCROLLABLE);
 
-    /* Judul Sistem / Nama Device */
-    lbl_header_title = lv_label_create(header_main);
-    lv_obj_set_pos(lbl_header_title, 10, 4);
-    if (strlen(g_app_settings.device_name) > 0) {
-        lv_label_set_text(lbl_header_title, g_app_settings.device_name);
-    } else {
-        lv_label_set_text(lbl_header_title, "ABSENSI RFID");
-    }
-    lv_obj_set_style_text_color(lbl_header_title, lv_color_hex(COLOR_DARK_TEXT_PRIMARY), 0);
-    lv_obj_set_style_text_font(lbl_header_title, &lv_font_montserrat_14, 0);
-
-    /* Badge Status RFID */
+    /* Badge 1: Status RFID */
     badge_rfid = lv_obj_create(header_main);
-    lv_obj_set_pos(badge_rfid, 236, 2);
-    lv_obj_set_size(badge_rfid, 75, 24);
+    lv_obj_set_pos(badge_rfid, 8, 2);
+    lv_obj_set_size(badge_rfid, 108, 24);
     lv_obj_set_style_bg_color(badge_rfid, lv_color_hex(0x064E3B), 0);
     lv_obj_set_style_border_color(badge_rfid, lv_color_hex(COLOR_GREEN_STATUS), 0);
     lv_obj_set_style_border_width(badge_rfid, 1, 0);
@@ -684,10 +772,10 @@ static void build_screen_main(void)
     lv_obj_set_style_text_color(lbl_badge_rfid, lv_color_hex(COLOR_GREEN_STATUS), 0);
     lv_obj_set_style_text_font(lbl_badge_rfid, &lv_font_montserrat_14, 0);
 
-    /* Badge Status Wi-Fi */
+    /* Badge 2: Status Wi-Fi */
     badge_wifi = lv_obj_create(header_main);
-    lv_obj_set_pos(badge_wifi, 317, 2);
-    lv_obj_set_size(badge_wifi, 76, 24);
+    lv_obj_set_pos(badge_wifi, 124, 2);
+    lv_obj_set_size(badge_wifi, 108, 24);
     lv_obj_set_style_bg_color(badge_wifi, lv_color_hex(0x450A0A), 0);
     lv_obj_set_style_border_color(badge_wifi, lv_color_hex(COLOR_RED_STATUS), 0);
     lv_obj_set_style_border_width(badge_wifi, 1, 0);
@@ -701,10 +789,27 @@ static void build_screen_main(void)
     lv_obj_set_style_text_color(lbl_badge_wifi, lv_color_hex(COLOR_RED_STATUS), 0);
     lv_obj_set_style_text_font(lbl_badge_wifi, &lv_font_montserrat_14, 0);
 
-    /* Badge Status SD Card */
+    /* Badge 3: Status API Server (bersebelahan dengan Wi-Fi dan MicroSD) */
+    badge_api = lv_obj_create(header_main);
+    lv_obj_set_pos(badge_api, 240, 2);
+    lv_obj_set_size(badge_api, 108, 24);
+    lv_obj_set_style_bg_color(badge_api, lv_color_hex(0x450A0A), 0);
+    lv_obj_set_style_border_color(badge_api, lv_color_hex(COLOR_RED_STATUS), 0);
+    lv_obj_set_style_border_width(badge_api, 1, 0);
+    lv_obj_set_style_radius(badge_api, 12, 0);
+    lv_obj_set_style_pad_all(badge_api, 0, 0);
+    lv_obj_remove_flag(badge_api, LV_OBJ_FLAG_SCROLLABLE);
+
+    lbl_badge_api = lv_label_create(badge_api);
+    lv_obj_center(lbl_badge_api);
+    lv_label_set_text(lbl_badge_api, "API: ERR");
+    lv_obj_set_style_text_color(lbl_badge_api, lv_color_hex(COLOR_RED_STATUS), 0);
+    lv_obj_set_style_text_font(lbl_badge_api, &lv_font_montserrat_14, 0);
+
+    /* Badge 4: Status SD Card */
     badge_sd = lv_obj_create(header_main);
-    lv_obj_set_pos(badge_sd, 398, 2);
-    lv_obj_set_size(badge_sd, 72, 24);
+    lv_obj_set_pos(badge_sd, 356, 2);
+    lv_obj_set_size(badge_sd, 108, 24);
     lv_obj_set_style_bg_color(badge_sd, lv_color_hex(0x450A0A), 0);
     lv_obj_set_style_border_color(badge_sd, lv_color_hex(COLOR_RED_STATUS), 0);
     lv_obj_set_style_border_width(badge_sd, 1, 0);
@@ -718,10 +823,10 @@ static void build_screen_main(void)
     lv_obj_set_style_text_color(lbl_badge_sd, lv_color_hex(COLOR_RED_STATUS), 0);
     lv_obj_set_style_text_font(lbl_badge_sd, &lv_font_montserrat_14, 0);
 
-    /* 2. CARD TAP HERO (Kiri: x: 12, y: 48, w: 295, h: 260) */
+    /* 2. CARD TAP HERO (Kiri: x: 12, y: 48, w: 258, h: 260) */
     card_hero = lv_obj_create(screen_main);
     lv_obj_set_pos(card_hero, 12, 48);
-    lv_obj_set_size(card_hero, 295, 260);
+    lv_obj_set_size(card_hero, 258, 260);
     lv_obj_set_style_bg_color(card_hero, lv_color_hex(COLOR_DARK_CARD), 0);
     lv_obj_set_style_border_color(card_hero, lv_color_hex(COLOR_CYAN_ACCENT), 0);
     lv_obj_set_style_border_width(card_hero, 2, 0);
@@ -731,7 +836,7 @@ static void build_screen_main(void)
 
     lbl_hero_title = lv_label_create(card_hero);
     lv_obj_set_pos(lbl_hero_title, 0, 4);
-    lv_obj_set_width(lbl_hero_title, 275);
+    lv_obj_set_width(lbl_hero_title, 238);
     lv_label_set_text(lbl_hero_title, "SILAKAN TAP KARTU");
     lv_obj_set_style_text_align(lbl_hero_title, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_style_text_color(lbl_hero_title, lv_color_hex(COLOR_CYAN_TEXT), 0);
@@ -739,35 +844,36 @@ static void build_screen_main(void)
 
     /* Kotak Sensor Visual Tap */
     tap_zone = lv_obj_create(card_hero);
-    lv_obj_set_pos(tap_zone, 8, 32);
-    lv_obj_set_size(tap_zone, 260, 95);
+    lv_obj_set_pos(tap_zone, 4, 32);
+    lv_obj_set_size(tap_zone, 230, 95);
     lv_obj_set_style_bg_color(tap_zone, lv_color_hex(COLOR_DARK_SUB_CARD), 0);
     lv_obj_set_style_border_color(tap_zone, lv_color_hex(COLOR_CYAN_ACCENT), 0);
     lv_obj_set_style_border_width(tap_zone, 1, 0);
     lv_obj_set_style_radius(tap_zone, 10, 0);
-    lv_obj_set_style_pad_all(tap_zone, 8, 0);
+    lv_obj_set_style_pad_all(tap_zone, 6, 0);
     lv_obj_remove_flag(tap_zone, LV_OBJ_FLAG_SCROLLABLE);
 
     lbl_tap_icon = lv_label_create(tap_zone);
     lv_obj_set_pos(lbl_tap_icon, 0, 10);
-    lv_obj_set_width(lbl_tap_icon, 244);
+    lv_obj_set_width(lbl_tap_icon, 216);
     lv_label_set_text(lbl_tap_icon, "((( RFID TAP )))");
     lv_obj_set_style_text_align(lbl_tap_icon, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_style_text_color(lbl_tap_icon, lv_color_hex(COLOR_GREEN_STATUS), 0);
     lv_obj_set_style_text_font(lbl_tap_icon, &lv_font_montserrat_22, 0);
 
     lbl_tap_desc = lv_label_create(tap_zone);
-    lv_obj_set_pos(lbl_tap_desc, 0, 52);
-    lv_obj_set_width(lbl_tap_desc, 244);
+    lv_obj_set_pos(lbl_tap_desc, 0, 50);
+    lv_obj_set_width(lbl_tap_desc, 216);
+    lv_label_set_long_mode(lbl_tap_desc, LV_LABEL_LONG_MODE_WRAP);
     lv_label_set_text(lbl_tap_desc, "Dekatkan kartu absensi Anda ke sensor");
     lv_obj_set_style_text_align(lbl_tap_desc, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_style_text_color(lbl_tap_desc, lv_color_hex(COLOR_DARK_TEXT_MUTED), 0);
-    lv_obj_set_style_text_font(lbl_tap_desc, &lv_font_montserrat_14, 0);
+    lv_obj_set_style_text_font(lbl_tap_desc, &lv_font_montserrat_12, 0);
 
     /* Kotak UID */
     box_uid = lv_obj_create(card_hero);
-    lv_obj_set_pos(box_uid, 8, 136);
-    lv_obj_set_size(box_uid, 260, 44);
+    lv_obj_set_pos(box_uid, 4, 136);
+    lv_obj_set_size(box_uid, 230, 44);
     lv_obj_set_style_bg_color(box_uid, lv_color_hex(0x060E1A), 0);
     lv_obj_set_style_border_color(box_uid, lv_color_hex(COLOR_DARK_BORDER), 0);
     lv_obj_set_style_border_width(box_uid, 1, 0);
@@ -783,8 +889,8 @@ static void build_screen_main(void)
 
     /* Kotak Status Absensi */
     box_status = lv_obj_create(card_hero);
-    lv_obj_set_pos(box_status, 8, 188);
-    lv_obj_set_size(box_status, 260, 50);
+    lv_obj_set_pos(box_status, 4, 188);
+    lv_obj_set_size(box_status, 230, 50);
     lv_obj_set_style_bg_color(box_status, lv_color_hex(0x060E1A), 0);
     lv_obj_set_style_border_color(box_status, lv_color_hex(COLOR_CYAN_ACCENT), 0);
     lv_obj_set_style_border_width(box_status, 1, 0);
@@ -793,90 +899,108 @@ static void build_screen_main(void)
     lv_obj_remove_flag(box_status, LV_OBJ_FLAG_SCROLLABLE);
 
     lbl_status = lv_label_create(box_status);
+    lv_obj_set_width(lbl_status, 218);
     lv_obj_center(lbl_status);
-    lv_label_set_text(lbl_status, "Siap Merekam Kehadiran Anda");
+    lv_label_set_long_mode(lbl_status, LV_LABEL_LONG_MODE_WRAP);
+    lv_obj_set_style_text_align(lbl_status, LV_TEXT_ALIGN_CENTER, 0);
+    lv_label_set_text(lbl_status, "Siap Merekam Kehadiran");
     lv_obj_set_style_text_color(lbl_status, lv_color_hex(COLOR_CYAN_TEXT), 0);
     lv_obj_set_style_text_font(lbl_status, &lv_font_montserrat_14, 0);
 
-    /* 3. CARD SUMMARY INFO (Kanan: x: 317, y: 48, w: 151, h: 260) */
+    /* 3. CARD INFO PERANGKAT & WAKTU (Kanan: x: 280, y: 48, w: 188, h: 260) */
     card_summary = lv_obj_create(screen_main);
-    lv_obj_set_pos(card_summary, 317, 48);
-    lv_obj_set_size(card_summary, 151, 260);
+    lv_obj_set_pos(card_summary, 280, 48);
+    lv_obj_set_size(card_summary, 188, 260);
     lv_obj_set_style_bg_color(card_summary, lv_color_hex(COLOR_DARK_CARD), 0);
     lv_obj_set_style_border_color(card_summary, lv_color_hex(COLOR_DARK_BORDER), 0);
     lv_obj_set_style_border_width(card_summary, 2, 0);
     lv_obj_set_style_radius(card_summary, 12, 0);
-    lv_obj_set_style_pad_all(card_summary, 6, 0);
+    lv_obj_set_style_pad_all(card_summary, 8, 0);
     lv_obj_remove_flag(card_summary, LV_OBJ_FLAG_SCROLLABLE);
 
-    lbl_sum_title = lv_label_create(card_summary);
-    lv_obj_set_pos(lbl_sum_title, 0, 2);
-    lv_obj_set_width(lbl_sum_title, 139);
-    lv_label_set_text(lbl_sum_title, "PILIH KEPERLUAN");
-    lv_obj_set_style_text_align(lbl_sum_title, LV_TEXT_ALIGN_CENTER, 0);
-    lv_obj_set_style_text_color(lbl_sum_title, lv_color_hex(COLOR_CYAN_TEXT), 0);
-    lv_obj_set_style_text_font(lbl_sum_title, &lv_font_montserrat_12, 0);
+    /* Waktu (Jam Digital Besar) */
+    lbl_clock_main = lv_label_create(card_summary);
+    lv_obj_set_pos(lbl_clock_main, 0, 10);
+    lv_obj_set_width(lbl_clock_main, 168);
+    lv_label_set_text(lbl_clock_main, "00:00:00");
+    lv_obj_set_style_text_align(lbl_clock_main, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_style_text_color(lbl_clock_main, lv_color_hex(COLOR_AMBER_STATUS), 0);
+    lv_obj_set_style_text_font(lbl_clock_main, &lv_font_montserrat_22, 0);
 
-    /* 6 Tombol Mode Presensi: Masuk, Istirahat Mulai, Istirahat Selesai, Pulang, Izin Keluar, Izin Masuk */
-    const char *mode_btn_labels[ATTEND_MODE_MAX] = {
-        "MASUK",
-        "ISTIRAHAT MULAI",
-        "ISTIRAHAT SELESAI",
-        "PULANG",
-        "IZIN KELUAR",
-        "IZIN MASUK"
-    };
-
-    for (int i = 0; i < ATTEND_MODE_MAX; i++) {
-        btn_attend_modes[i] = lv_button_create(card_summary);
-        lv_obj_set_pos(btn_attend_modes[i], 0, 18 + (i * 25));
-        lv_obj_set_size(btn_attend_modes[i], 139, 23);
-        lv_obj_set_style_radius(btn_attend_modes[i], 5, 0);
-        lv_obj_set_style_pad_all(btn_attend_modes[i], 0, 0);
-        lv_obj_set_style_border_width(btn_attend_modes[i], 1, 0);
-        lv_obj_add_event_cb(btn_attend_modes[i], btn_attend_mode_cb, LV_EVENT_CLICKED, (void *)(uintptr_t)i);
-
-        lbl_attend_modes[i] = lv_label_create(btn_attend_modes[i]);
-        lv_obj_center(lbl_attend_modes[i]);
-        lv_label_set_text(lbl_attend_modes[i], mode_btn_labels[i]);
-        lv_obj_set_style_text_font(lbl_attend_modes[i], &lv_font_montserrat_12, 0);
-    }
-    update_attend_mode_buttons_ui();
-
-    /* Pembatas garis */
-    div_summary_line = lv_obj_create(card_summary);
-    lv_obj_set_pos(div_summary_line, 0, 172);
-    lv_obj_set_size(div_summary_line, 139, 1);
-    lv_obj_set_style_bg_color(div_summary_line, lv_color_hex(COLOR_DARK_BORDER), 0);
-    lv_obj_set_style_border_width(div_summary_line, 0, 0);
+    lbl_clock_tz = lv_label_create(card_summary);
+    lv_obj_set_pos(lbl_clock_tz, 0, 38);
+    lv_obj_set_width(lbl_clock_tz, 168);
+    lv_label_set_text(lbl_clock_tz, "WIB");
+    lv_obj_set_style_text_align(lbl_clock_tz, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_style_text_color(lbl_clock_tz, lv_color_hex(COLOR_DARK_TEXT_MUTED), 0);
+    lv_obj_set_style_text_font(lbl_clock_tz, &lv_font_montserrat_12, 0);
 
     /* Tanggal */
-    lbl_date_title = lv_label_create(card_summary);
-    lv_obj_set_pos(lbl_date_title, 0, 176);
-    lv_obj_set_width(lbl_date_title, 139);
-    lv_label_set_text(lbl_date_title, "TANGGAL");
-    lv_obj_set_style_text_align(lbl_date_title, LV_TEXT_ALIGN_CENTER, 0);
-    lv_obj_set_style_text_color(lbl_date_title, lv_color_hex(COLOR_DARK_TEXT_MUTED), 0);
-    lv_obj_set_style_text_font(lbl_date_title, &lv_font_montserrat_12, 0);
-
     lbl_date_val = lv_label_create(card_summary);
-    lv_obj_set_pos(lbl_date_val, 0, 192);
-    lv_obj_set_width(lbl_date_val, 139);
+    lv_obj_set_pos(lbl_date_val, 0, 58);
+    lv_obj_set_width(lbl_date_val, 168);
     lv_label_set_text(lbl_date_val, "2026-10-28");
     lv_obj_set_style_text_align(lbl_date_val, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_style_text_color(lbl_date_val, lv_color_hex(COLOR_DARK_TEXT_PRIMARY), 0);
-    lv_obj_set_style_text_font(lbl_date_val, &lv_font_montserrat_14, 0);
+    lv_obj_set_style_text_font(lbl_date_val, &lv_font_montserrat_16, 0);
 
-    /* Jam Digital (dipindahkan dari navbar ke bawah tanggal) */
-    lbl_clock_main = lv_label_create(card_summary);
-    lv_obj_set_pos(lbl_clock_main, 0, 218);
-    lv_obj_set_width(lbl_clock_main, 139);
-    lv_label_set_text(lbl_clock_main, "00:00:00 WIB");
-    lv_obj_set_style_text_align(lbl_clock_main, LV_TEXT_ALIGN_CENTER, 0);
-    lv_obj_set_style_text_color(lbl_clock_main, lv_color_hex(COLOR_AMBER_STATUS), 0);
-    lv_obj_set_style_text_font(lbl_clock_main, &lv_font_montserrat_16, 0);
+    /* Pembatas garis */
+    div_summary_line = lv_obj_create(card_summary);
+    lv_obj_set_pos(div_summary_line, 14, 86);
+    lv_obj_set_size(div_summary_line, 140, 1);
+    lv_obj_set_style_bg_color(div_summary_line, lv_color_hex(COLOR_DARK_BORDER), 0);
+    lv_obj_set_style_border_width(div_summary_line, 0, 0);
 
-    /* Subtle indicator dot di pojok kanan bawah (petunjuk sentuh admin) */
+    /* Nama Perangkat (dipindah dari header kiri atas ke panel utama) */
+    lbl_device_title = lv_label_create(card_summary);
+    lv_obj_set_pos(lbl_device_title, 0, 96);
+    lv_obj_set_width(lbl_device_title, 168);
+    lv_label_set_text(lbl_device_title, "PERANGKAT");
+    lv_obj_set_style_text_align(lbl_device_title, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_style_text_color(lbl_device_title, lv_color_hex(COLOR_DARK_TEXT_MUTED), 0);
+    lv_obj_set_style_text_font(lbl_device_title, &lv_font_montserrat_12, 0);
+
+    lbl_device_name_main = lv_label_create(card_summary);
+    lv_obj_set_pos(lbl_device_name_main, 0, 114);
+    lv_obj_set_width(lbl_device_name_main, 168);
+    lv_label_set_long_mode(lbl_device_name_main, LV_LABEL_LONG_MODE_WRAP);
+    if (strlen(g_app_settings.device_name) > 0) {
+        lv_label_set_text(lbl_device_name_main, g_app_settings.device_name);
+    } else if (strlen(g_app_settings.device_code) > 0) {
+        lv_label_set_text(lbl_device_name_main, g_app_settings.device_code);
+    } else {
+        lv_label_set_text(lbl_device_name_main, "ABSENSI RFID");
+    }
+    lv_obj_set_style_text_align(lbl_device_name_main, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_style_text_color(lbl_device_name_main, lv_color_hex(COLOR_CYAN_TEXT), 0);
+    lv_obj_set_style_text_font(lbl_device_name_main, &lv_font_montserrat_16, 0);
+
+    /* Notifikasi Gangguan & Tombol Reset Mandiri (Muncul hanya jika ada kendala Wi-Fi / API / SD / RFID) */
+    lbl_main_issue = lv_label_create(card_summary);
+    lv_obj_set_pos(lbl_main_issue, 0, 160);
+    lv_obj_set_width(lbl_main_issue, 168);
+    lv_label_set_long_mode(lbl_main_issue, LV_LABEL_LONG_MODE_WRAP);
+    lv_label_set_text(lbl_main_issue, "Wi-Fi Belum Tersambung");
+    lv_obj_set_style_text_align(lbl_main_issue, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_style_text_color(lbl_main_issue, lv_color_hex(COLOR_RED_STATUS), 0);
+    lv_obj_set_style_text_font(lbl_main_issue, &lv_font_montserrat_12, 0);
+
+    btn_main_reset = lv_button_create(card_summary);
+    lv_obj_set_pos(btn_main_reset, 8, 182);
+    lv_obj_set_size(btn_main_reset, 152, 38);
+    lv_obj_set_style_bg_color(btn_main_reset, lv_color_hex(0x7F1D1D), 0);
+    lv_obj_set_style_border_color(btn_main_reset, lv_color_hex(COLOR_RED_STATUS), 0);
+    lv_obj_set_style_border_width(btn_main_reset, 1, 0);
+    lv_obj_set_style_radius(btn_main_reset, 8, 0);
+    lv_obj_add_event_cb(btn_main_reset, btn_main_reset_cb, LV_EVENT_CLICKED, NULL);
+
+    lbl_main_reset = lv_label_create(btn_main_reset);
+    lv_obj_center(lbl_main_reset);
+    lv_label_set_text(lbl_main_reset, LV_SYMBOL_REFRESH " RESET DEVICE");
+    lv_obj_set_style_text_color(lbl_main_reset, lv_color_hex(0xFFFFFF), 0);
+    lv_obj_set_style_text_font(lbl_main_reset, &lv_font_montserrat_14, 0);
+
+    /* Subtle indicator dot di pojok kanan bawah (petunjuk sentuh tahan 3 detik untuk menu PIN) */
     corner_hint_dot = lv_obj_create(screen_main);
     lv_obj_set_pos(corner_hint_dot, 468, 308);
     lv_obj_set_size(corner_hint_dot, 8, 8);
@@ -911,7 +1035,7 @@ static void build_screen_password(void)
     lbl_pin_title = lv_label_create(box_pin_container);
     lv_obj_set_pos(lbl_pin_title, 0, 4);
     lv_obj_set_width(lbl_pin_title, 360);
-    lv_label_set_text(lbl_pin_title, "MASUKKAN PIN ADMIN");
+    lv_label_set_text(lbl_pin_title, "MASUKKAN PIN PENGATURAN");
     lv_obj_set_style_text_align(lbl_pin_title, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_style_text_color(lbl_pin_title, lv_color_hex(COLOR_CYAN_TEXT), 0);
     lv_obj_set_style_text_font(lbl_pin_title, &lv_font_montserrat_16, 0);
@@ -920,7 +1044,7 @@ static void build_screen_password(void)
     lbl_pin_subtitle = lv_label_create(box_pin_container);
     lv_obj_set_pos(lbl_pin_subtitle, 0, 26);
     lv_obj_set_width(lbl_pin_subtitle, 360);
-    lv_label_set_text(lbl_pin_subtitle, "Verifikasi akses menu konfigurasi");
+    lv_label_set_text(lbl_pin_subtitle, "PIN Device atau PIN Super Admin");
     lv_obj_set_style_text_align(lbl_pin_subtitle, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_style_text_color(lbl_pin_subtitle, lv_color_hex(COLOR_DARK_TEXT_MUTED), 0);
     lv_obj_set_style_text_font(lbl_pin_subtitle, &lv_font_montserrat_14, 0);
@@ -1039,8 +1163,8 @@ static void build_screen_admin(void)
 
     /* Judul Header */
     lbl_admin_title = lv_label_create(header_admin);
-    lv_obj_set_pos(lbl_admin_title, 130, 6);
-    lv_label_set_text(lbl_admin_title, "PENGATURAN ADMIN");
+    lv_obj_set_pos(lbl_admin_title, 124, 6);
+    lv_label_set_text(lbl_admin_title, "PENGATURAN DEVICE");
     lv_obj_set_style_text_color(lbl_admin_title, lv_color_hex(COLOR_DARK_TEXT_PRIMARY), 0);
     lv_obj_set_style_text_font(lbl_admin_title, &lv_font_montserrat_16, 0);
 
@@ -1081,82 +1205,7 @@ static void build_screen_admin(void)
     lv_obj_set_scroll_dir(tab_sistem, LV_DIR_VER);
     lv_obj_set_scrollbar_mode(tab_sistem, LV_SCROLLBAR_MODE_AUTO);
 
-    /* Panel 1: Identitas Device & Akses PIN (Tinggi diperbesar dari 106 -> 158 agar tidak mepet) */
-    card_sistem_dev = lv_obj_create(tab_sistem);
-    lv_obj_set_size(card_sistem_dev, 456, 158);
-    lv_obj_set_style_radius(card_sistem_dev, 10, 0);
-    lv_obj_set_style_pad_all(card_sistem_dev, 10, 0);
-    lv_obj_remove_flag(card_sistem_dev, LV_OBJ_FLAG_SCROLLABLE);
-
-    lbl_sec_dev_t = lv_label_create(card_sistem_dev);
-    lv_obj_set_pos(lbl_sec_dev_t, 0, 0);
-    lv_label_set_text(lbl_sec_dev_t, "1. IDENTITAS PERANGKAT & AKSES PIN");
-    lv_obj_set_style_text_color(lbl_sec_dev_t, lv_color_hex(COLOR_CYAN_TEXT), 0);
-    lv_obj_set_style_text_font(lbl_sec_dev_t, &lv_font_montserrat_14, 0);
-
-    /* Baris 1: Kode Device (Kiri) & PIN Admin (Kanan) */
-    lbl_dev_code_t = lv_label_create(card_sistem_dev);
-    lv_obj_set_pos(lbl_dev_code_t, 0, 30);
-    lv_label_set_text(lbl_dev_code_t, "Kode:");
-    lv_obj_set_style_text_font(lbl_dev_code_t, &lv_font_montserrat_14, 0);
-
-    ta_device_code = lv_textarea_create(card_sistem_dev);
-    lv_obj_set_pos(ta_device_code, 55, 24);
-    lv_obj_set_size(ta_device_code, 155, 34);
-    lv_textarea_set_placeholder_text(ta_device_code, "GATE-001");
-    lv_textarea_set_one_line(ta_device_code, true);
-    lv_obj_add_event_cb(ta_device_code, ta_wifi_focus_cb, LV_EVENT_ALL, NULL);
-
-    lbl_admin_pin_t = lv_label_create(card_sistem_dev);
-    lv_obj_set_pos(lbl_admin_pin_t, 224, 30);
-    lv_label_set_text(lbl_admin_pin_t, "PIN:");
-    lv_obj_set_style_text_font(lbl_admin_pin_t, &lv_font_montserrat_14, 0);
-
-    ta_admin_pin = lv_textarea_create(card_sistem_dev);
-    lv_obj_set_pos(ta_admin_pin, 268, 24);
-    lv_obj_set_size(ta_admin_pin, 162, 34);
-    lv_textarea_set_password_mode(ta_admin_pin, true);
-    lv_textarea_set_placeholder_text(ta_admin_pin, "Min 4 digit");
-    lv_textarea_set_one_line(ta_admin_pin, true);
-    lv_obj_add_event_cb(ta_admin_pin, ta_wifi_focus_cb, LV_EVENT_ALL, NULL);
-
-    /* Baris 2: Nama Device (Lebar penuh di kiri) + Tombol Simpan di Kanan */
-    lbl_dev_name_t = lv_label_create(card_sistem_dev);
-    lv_obj_set_pos(lbl_dev_name_t, 0, 72);
-    lv_label_set_text(lbl_dev_name_t, "Nama:");
-    lv_obj_set_style_text_font(lbl_dev_name_t, &lv_font_montserrat_14, 0);
-
-    ta_device_name = lv_textarea_create(card_sistem_dev);
-    lv_obj_set_pos(ta_device_name, 55, 66);
-    lv_obj_set_size(ta_device_name, 245, 34);
-    lv_textarea_set_placeholder_text(ta_device_name, "Gate Utama");
-    lv_textarea_set_one_line(ta_device_name, true);
-    lv_obj_add_event_cb(ta_device_name, ta_wifi_focus_cb, LV_EVENT_ALL, NULL);
-
-    btn_save_device = lv_button_create(card_sistem_dev);
-    lv_obj_set_pos(btn_save_device, 310, 66);
-    lv_obj_set_size(btn_save_device, 120, 34);
-    lv_obj_set_style_bg_color(btn_save_device, lv_color_hex(0x064E3B), 0);
-    lv_obj_set_style_border_color(btn_save_device, lv_color_hex(COLOR_GREEN_STATUS), 0);
-    lv_obj_set_style_border_width(btn_save_device, 1, 0);
-    lv_obj_set_style_radius(btn_save_device, 6, 0);
-    lv_obj_add_event_cb(btn_save_device, btn_save_device_cb, LV_EVENT_CLICKED, NULL);
-
-    lbl_save_dev_btn = lv_label_create(btn_save_device);
-    lv_obj_center(lbl_save_dev_btn);
-    lv_label_set_text(lbl_save_dev_btn, LV_SYMBOL_SAVE " SIMPAN");
-    lv_obj_set_style_text_color(lbl_save_dev_btn, lv_color_hex(COLOR_GREEN_STATUS), 0);
-    lv_obj_set_style_text_font(lbl_save_dev_btn, &lv_font_montserrat_14, 0);
-
-    /* Baris 3: Feedback Status (Lebar penuh 430px sehingga tidak pernah terpotong) */
-    lbl_device_feedback = lv_label_create(card_sistem_dev);
-    lv_obj_set_pos(lbl_device_feedback, 0, 112);
-    lv_obj_set_width(lbl_device_feedback, 430);
-    lv_label_set_text(lbl_device_feedback, "Status: Siap");
-    lv_obj_set_style_text_color(lbl_device_feedback, lv_color_hex(COLOR_CYAN_TEXT), 0);
-    lv_obj_set_style_text_font(lbl_device_feedback, &lv_font_montserrat_14, 0);
-
-    /* Panel 2: Display, Rotasi & Sensor LPCD RFID (Tinggi 252 untuk menampung Anti-Passback) */
+    /* Panel 1: Display, Rotasi & Sensor LPCD RFID (Identitas & PIN dipindah ke Super Admin) */
     card_sistem_disp = lv_obj_create(tab_sistem);
     lv_obj_set_size(card_sistem_disp, 456, 252);
     lv_obj_set_style_radius(card_sistem_disp, 10, 0);
@@ -1165,7 +1214,7 @@ static void build_screen_admin(void)
 
     lbl_sec_disp_t = lv_label_create(card_sistem_disp);
     lv_obj_set_pos(lbl_sec_disp_t, 0, 0);
-    lv_label_set_text(lbl_sec_disp_t, "2. TAMPILAN, ROTASI & SENSOR LPCD");
+    lv_label_set_text(lbl_sec_disp_t, "1. TAMPILAN, ROTASI & SENSOR LPCD");
     lv_obj_set_style_text_color(lbl_sec_disp_t, lv_color_hex(COLOR_CYAN_TEXT), 0);
     lv_obj_set_style_text_font(lbl_sec_disp_t, &lv_font_montserrat_14, 0);
 
@@ -1299,7 +1348,7 @@ static void build_screen_admin(void)
 
     lbl_sec_act_t = lv_label_create(card_sistem_act);
     lv_obj_set_pos(lbl_sec_act_t, 0, 0);
-    lv_label_set_text(lbl_sec_act_t, "3. AKSI PERANGKAT & SOFT RESET");
+    lv_label_set_text(lbl_sec_act_t, "2. AKSI PERANGKAT & SOFT RESET");
     lv_obj_set_style_text_color(lbl_sec_act_t, lv_color_hex(COLOR_CYAN_TEXT), 0);
     lv_obj_set_style_text_font(lbl_sec_act_t, &lv_font_montserrat_14, 0);
 
@@ -1431,45 +1480,7 @@ static void build_screen_admin(void)
     lv_obj_set_style_text_color(lbl_wifi_feedback, lv_color_hex(COLOR_AMBER_STATUS), 0);
     lv_obj_set_style_text_font(lbl_wifi_feedback, &lv_font_montserrat_14, 0);
 
-    /* Panel 2: UPDATE FIRMWARE OTA VIA WEB SERVER (SoftAP) (Tinggi 130 agar deskripsi & tombol tidak tabrakan) */
-    card_ota_setup = lv_obj_create(tab_jaringan);
-    lv_obj_set_size(card_ota_setup, 456, 130);
-    lv_obj_set_style_radius(card_ota_setup, 10, 0);
-    lv_obj_set_style_pad_all(card_ota_setup, 10, 0);
-    lv_obj_set_style_border_color(card_ota_setup, lv_color_hex(COLOR_AMBER_STATUS), 0);
-    lv_obj_set_style_border_width(card_ota_setup, 2, 0);
-    lv_obj_remove_flag(card_ota_setup, LV_OBJ_FLAG_SCROLLABLE);
-
-    lbl_sec_ota_t = lv_label_create(card_ota_setup);
-    lv_obj_set_pos(lbl_sec_ota_t, 0, 0);
-    lv_label_set_text(lbl_sec_ota_t, LV_SYMBOL_UPLOAD "  2. UPDATE FIRMWARE OVER-THE-AIR (OTA)");
-    lv_obj_set_style_text_color(lbl_sec_ota_t, lv_color_hex(COLOR_AMBER_STATUS), 0);
-    lv_obj_set_style_text_font(lbl_sec_ota_t, &lv_font_montserrat_14, 0);
-
-    lbl_ota_desc = lv_label_create(card_ota_setup);
-    lv_obj_set_pos(lbl_ota_desc, 0, 24);
-    lv_obj_set_width(lbl_ota_desc, 436);
-    lv_label_set_long_mode(lbl_ota_desc, LV_LABEL_LONG_MODE_WRAP);
-    lv_label_set_text(lbl_ota_desc, "Alihkan ke Wi-Fi SoftAP lokal untuk update firmware STM32 & ESP32 lewat browser HP/Laptop.");
-    lv_obj_set_style_text_color(lbl_ota_desc, lv_color_hex(COLOR_DARK_TEXT_MUTED), 0);
-    lv_obj_set_style_text_font(lbl_ota_desc, &lv_font_montserrat_14, 0);
-
-    btn_start_ota_ap = lv_button_create(card_ota_setup);
-    lv_obj_set_pos(btn_start_ota_ap, 0, 68);
-    lv_obj_set_size(btn_start_ota_ap, 436, 38);
-    lv_obj_set_style_bg_color(btn_start_ota_ap, lv_color_hex(0x78350F), 0);
-    lv_obj_set_style_border_color(btn_start_ota_ap, lv_color_hex(COLOR_AMBER_STATUS), 0);
-    lv_obj_set_style_border_width(btn_start_ota_ap, 1, 0);
-    lv_obj_set_style_radius(btn_start_ota_ap, 6, 0);
-    lv_obj_add_event_cb(btn_start_ota_ap, btn_start_ota_ap_cb, LV_EVENT_CLICKED, NULL);
-
-    lbl_start_ota_btn = lv_label_create(btn_start_ota_ap);
-    lv_obj_center(lbl_start_ota_btn);
-    lv_label_set_text(lbl_start_ota_btn, LV_SYMBOL_WIFI "  AKTIFKAN MODE WEB SERVER OTA (SoftAP)");
-    lv_obj_set_style_text_color(lbl_start_ota_btn, lv_color_hex(COLOR_AMBER_STATUS), 0);
-    lv_obj_set_style_text_font(lbl_start_ota_btn, &lv_font_montserrat_14, 0);
-
-    /* Panel 3: Sinkronisasi Backend & NTP (Tinggi diperbesar ke 146 agar status feedback tidak mepet bawah) */
+    /* Panel 2: Sinkronisasi Backend & NTP (Update Firmware OTA dipindah ke Super Admin) */
     card_sync_setup = lv_obj_create(tab_jaringan);
     lv_obj_set_size(card_sync_setup, 456, 146);
     lv_obj_set_style_radius(card_sync_setup, 10, 0);
@@ -1478,7 +1489,7 @@ static void build_screen_admin(void)
 
     lbl_sec_sync_t = lv_label_create(card_sync_setup);
     lv_obj_set_pos(lbl_sec_sync_t, 0, 0);
-    lv_label_set_text(lbl_sec_sync_t, "3. SINKRONISASI SERVER & CLOCK NTP");
+    lv_label_set_text(lbl_sec_sync_t, "2. SINKRONISASI SERVER & CLOCK NTP");
     lv_obj_set_style_text_color(lbl_sec_sync_t, lv_color_hex(COLOR_CYAN_TEXT), 0);
     lv_obj_set_style_text_font(lbl_sec_sync_t, &lv_font_montserrat_14, 0);
 
@@ -1885,16 +1896,16 @@ static void build_screen_admin(void)
     lv_label_set_text(lbl_info_rfid_proto, "- Protokol: ISO14443A (Mifare/e-KTP), ISO14443B, ISO15693");
     lv_obj_set_style_text_font(lbl_info_rfid_proto, &lv_font_montserrat_14, 0);
 
-    /* Panel 3: Firmware & Status Memori */
+    /* Panel 3: Firmware, API & Status Memori */
     card_info_sys = lv_obj_create(tab_info);
-    lv_obj_set_size(card_info_sys, 456, 108);
+    lv_obj_set_size(card_info_sys, 456, 134);
     lv_obj_set_style_radius(card_info_sys, 10, 0);
     lv_obj_set_style_pad_all(card_info_sys, 10, 0);
     lv_obj_remove_flag(card_info_sys, LV_OBJ_FLAG_SCROLLABLE);
 
     lbl_info_sys_sec = lv_label_create(card_info_sys);
     lv_obj_set_pos(lbl_info_sys_sec, 0, 0);
-    lv_label_set_text(lbl_info_sys_sec, "[3] FIRMWARE & STATUS MEMORI");
+    lv_label_set_text(lbl_info_sys_sec, "[3] FIRMWARE, API SERVER & MEMORI");
     lv_obj_set_style_text_color(lbl_info_sys_sec, lv_color_hex(COLOR_CYAN_TEXT), 0);
     lv_obj_set_style_text_font(lbl_info_sys_sec, &lv_font_montserrat_14, 0);
 
@@ -1902,7 +1913,7 @@ static void build_screen_admin(void)
     lv_obj_set_pos(lbl_info_fw_ver, 4, 24);
     lv_obj_set_width(lbl_info_fw_ver, 432);
     lv_label_set_long_mode(lbl_info_fw_ver, LV_LABEL_LONG_MODE_WRAP);
-    lv_label_set_text(lbl_info_fw_ver, "- Versi Firmware: v2.5.0-LPCD-AX (Build: 2026-10-26)");
+    lv_label_set_text(lbl_info_fw_ver, "- Versi Firmware: v2.6.0-LPCD-AX");
     lv_obj_set_style_text_font(lbl_info_fw_ver, &lv_font_montserrat_14, 0);
 
     lbl_info_mcu_info = lv_label_create(card_info_sys);
@@ -1918,6 +1929,332 @@ static void build_screen_admin(void)
     lv_label_set_long_mode(lbl_info_mem_info, LV_LABEL_LONG_MODE_WRAP);
     lv_label_set_text(lbl_info_mem_info, "- Memori: CCMRAM 64KB (OK) | SRAM 128KB (OK)");
     lv_obj_set_style_text_font(lbl_info_mem_info, &lv_font_montserrat_14, 0);
+
+    lbl_info_api_info = lv_label_create(card_info_sys);
+    lv_obj_set_pos(lbl_info_api_info, 4, 84);
+    lv_obj_set_width(lbl_info_api_info, 432);
+    lv_label_set_long_mode(lbl_info_api_info, LV_LABEL_LONG_MODE_WRAP);
+    lv_label_set_text_fmt(lbl_info_api_info, "- API: %s", g_app_settings.api_url);
+    lv_obj_set_style_text_color(lbl_info_api_info, lv_color_hex(COLOR_CYAN_TEXT), 0);
+    lv_obj_set_style_text_font(lbl_info_api_info, &lv_font_montserrat_12, 0);
+}
+
+/**
+  * @brief  Membangun Layar Pengaturan Super Admin (PIN 2001: API Server, Identitas Perangkat, Update OTA)
+  */
+static void build_screen_super_admin(void)
+{
+    screen_super_admin = lv_obj_create(NULL);
+    lv_obj_set_style_bg_color(screen_super_admin, lv_color_hex(COLOR_DARK_BG), 0);
+    lv_obj_set_style_bg_opa(screen_super_admin, LV_OPA_COVER, 0);
+    lv_obj_remove_flag(screen_super_admin, LV_OBJ_FLAG_SCROLLABLE);
+
+    /* 1. Header Super Admin Bar (y: 0, h: 38, w: 480) - Aksen Amber agar beda dari Pengaturan Device */
+    header_super = lv_obj_create(screen_super_admin);
+    lv_obj_set_pos(header_super, 0, 0);
+    lv_obj_set_size(header_super, 480, 38);
+    lv_obj_set_style_bg_color(header_super, lv_color_hex(0x111827), 0);
+    lv_obj_set_style_border_color(header_super, lv_color_hex(COLOR_AMBER_STATUS), 0);
+    lv_obj_set_style_border_width(header_super, 2, 0);
+    lv_obj_set_style_border_side(header_super, LV_BORDER_SIDE_BOTTOM, 0);
+    lv_obj_set_style_radius(header_super, 0, 0);
+    lv_obj_set_style_pad_all(header_super, 3, 0);
+    lv_obj_remove_flag(header_super, LV_OBJ_FLAG_SCROLLABLE);
+
+    btn_super_back = lv_button_create(header_super);
+    lv_obj_set_pos(btn_super_back, 6, 2);
+    lv_obj_set_size(btn_super_back, 100, 28);
+    lv_obj_set_style_bg_color(btn_super_back, lv_color_hex(COLOR_DARK_CARD), 0);
+    lv_obj_set_style_border_color(btn_super_back, lv_color_hex(COLOR_AMBER_STATUS), 0);
+    lv_obj_set_style_border_width(btn_super_back, 1, 0);
+    lv_obj_set_style_radius(btn_super_back, 6, 0);
+    lv_obj_add_event_cb(btn_super_back, btn_super_back_cb, LV_EVENT_CLICKED, NULL);
+
+    lbl_super_back = lv_label_create(btn_super_back);
+    lv_obj_center(lbl_super_back);
+    lv_label_set_text(lbl_super_back, "< KEMBALI");
+    lv_obj_set_style_text_color(lbl_super_back, lv_color_hex(COLOR_AMBER_STATUS), 0);
+    lv_obj_set_style_text_font(lbl_super_back, &lv_font_montserrat_14, 0);
+
+    lbl_super_title = lv_label_create(header_super);
+    lv_obj_set_pos(lbl_super_title, 150, 6);
+    lv_label_set_text(lbl_super_title, "SUPER ADMIN");
+    lv_obj_set_style_text_color(lbl_super_title, lv_color_hex(COLOR_AMBER_STATUS), 0);
+    lv_obj_set_style_text_font(lbl_super_title, &lv_font_montserrat_16, 0);
+
+    lbl_super_clock = lv_label_create(header_super);
+    lv_obj_set_pos(lbl_super_clock, 388, 6);
+    lv_label_set_text(lbl_super_clock, "00:00:00");
+    lv_obj_set_style_text_color(lbl_super_clock, lv_color_hex(COLOR_AMBER_STATUS), 0);
+    lv_obj_set_style_text_font(lbl_super_clock, &lv_font_montserrat_14, 0);
+
+    /* 2. Tabview Super Admin (3 Tab Sensitif: API SERVER, IDENTITAS, UPDATE OTA) */
+    tabview_super = lv_tabview_create(screen_super_admin);
+    lv_obj_set_pos(tabview_super, 0, 40);
+    lv_obj_set_size(tabview_super, 480, 280);
+    lv_obj_set_style_bg_color(tabview_super, lv_color_hex(COLOR_DARK_BG), 0);
+    lv_tabview_set_tab_bar_size(tabview_super, 32);
+
+    lv_obj_t * tv_scont = lv_tabview_get_content(tabview_super);
+    if (tv_scont != NULL) {
+        lv_obj_remove_flag(tv_scont, LV_OBJ_FLAG_SCROLLABLE);
+    }
+
+    tab_super_api       = lv_tabview_add_tab(tabview_super, "API SERVER");
+    tab_super_identitas = lv_tabview_add_tab(tabview_super, "IDENTITAS");
+    tab_super_ota       = lv_tabview_add_tab(tabview_super, "UPDATE OTA");
+
+    /* ====================================================================== */
+    /* SUPER TAB 1: KONFIGURASI ALAMAT API SERVER (UTAMA / CADANGAN)          */
+    /* ====================================================================== */
+    lv_obj_set_style_pad_all(tab_super_api, 8, 0);
+    lv_obj_set_style_pad_row(tab_super_api, 10, 0);
+    lv_obj_set_flex_flow(tab_super_api, LV_FLEX_FLOW_COLUMN);
+    lv_obj_add_flag(tab_super_api, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_scroll_dir(tab_super_api, LV_DIR_VER);
+    lv_obj_set_scrollbar_mode(tab_super_api, LV_SCROLLBAR_MODE_AUTO);
+
+    card_super_api = lv_obj_create(tab_super_api);
+    lv_obj_set_size(card_super_api, 456, 224);
+    lv_obj_set_style_radius(card_super_api, 10, 0);
+    lv_obj_set_style_pad_all(card_super_api, 10, 0);
+    lv_obj_remove_flag(card_super_api, LV_OBJ_FLAG_SCROLLABLE);
+
+    lbl_sec_api_t = lv_label_create(card_super_api);
+    lv_obj_set_pos(lbl_sec_api_t, 0, 0);
+    lv_label_set_text(lbl_sec_api_t, "1. ALAMAT API SERVER (UTAMA / CADANGAN)");
+    lv_obj_set_style_text_color(lbl_sec_api_t, lv_color_hex(COLOR_AMBER_STATUS), 0);
+    lv_obj_set_style_text_font(lbl_sec_api_t, &lv_font_montserrat_14, 0);
+
+    lbl_super_api_status = lv_label_create(card_super_api);
+    lv_obj_set_pos(lbl_super_api_status, 0, 22);
+    lv_obj_set_width(lbl_super_api_status, 434);
+    lv_label_set_text(lbl_super_api_status, "Status API: Memeriksa koneksi...");
+    lv_obj_set_style_text_color(lbl_super_api_status, lv_color_hex(COLOR_AMBER_STATUS), 0);
+    lv_obj_set_style_text_font(lbl_super_api_status, &lv_font_montserrat_14, 0);
+
+    lbl_api_url_t = lv_label_create(card_super_api);
+    lv_obj_set_pos(lbl_api_url_t, 0, 46);
+    lv_label_set_text(lbl_api_url_t, "Base URL API:");
+    lv_obj_set_style_text_font(lbl_api_url_t, &lv_font_montserrat_14, 0);
+
+    ta_api_url = lv_textarea_create(card_super_api);
+    lv_obj_set_pos(ta_api_url, 0, 66);
+    lv_obj_set_size(ta_api_url, 434, 36);
+    lv_textarea_set_placeholder_text(ta_api_url, "https://device.dsalute.id/api/v1");
+    lv_textarea_set_max_length(ta_api_url, 95);
+    lv_textarea_set_one_line(ta_api_url, true);
+    lv_obj_add_event_cb(ta_api_url, ta_wifi_focus_cb, LV_EVENT_ALL, NULL);
+
+    lbl_api_hint = lv_label_create(card_super_api);
+    lv_obj_set_pos(lbl_api_hint, 0, 106);
+    lv_obj_set_width(lbl_api_hint, 434);
+    lv_label_set_text(lbl_api_hint, "Otomatis: /health.php, /time.php, /transactions.php, /register.php");
+    lv_obj_set_style_text_color(lbl_api_hint, lv_color_hex(COLOR_DARK_TEXT_MUTED), 0);
+    lv_obj_set_style_text_font(lbl_api_hint, &lv_font_montserrat_12, 0);
+
+    btn_save_api = lv_button_create(card_super_api);
+    lv_obj_set_pos(btn_save_api, 0, 128);
+    lv_obj_set_size(btn_save_api, 168, 36);
+    lv_obj_set_style_bg_color(btn_save_api, lv_color_hex(0x064E3B), 0);
+    lv_obj_set_style_border_color(btn_save_api, lv_color_hex(COLOR_GREEN_STATUS), 0);
+    lv_obj_set_style_border_width(btn_save_api, 1, 0);
+    lv_obj_set_style_radius(btn_save_api, 6, 0);
+    lv_obj_add_event_cb(btn_save_api, btn_save_api_cb, LV_EVENT_CLICKED, NULL);
+
+    lbl_save_api_btn = lv_label_create(btn_save_api);
+    lv_obj_center(lbl_save_api_btn);
+    lv_label_set_text(lbl_save_api_btn, LV_SYMBOL_SAVE " SIMPAN & TEST");
+    lv_obj_set_style_text_color(lbl_save_api_btn, lv_color_hex(COLOR_GREEN_STATUS), 0);
+    lv_obj_set_style_text_font(lbl_save_api_btn, &lv_font_montserrat_14, 0);
+
+    btn_test_api = lv_button_create(card_super_api);
+    lv_obj_set_pos(btn_test_api, 176, 128);
+    lv_obj_set_size(btn_test_api, 126, 36);
+    lv_obj_set_style_bg_color(btn_test_api, lv_color_hex(0x0C4A6E), 0);
+    lv_obj_set_style_border_color(btn_test_api, lv_color_hex(COLOR_CYAN_ACCENT), 0);
+    lv_obj_set_style_border_width(btn_test_api, 1, 0);
+    lv_obj_set_style_radius(btn_test_api, 6, 0);
+    lv_obj_add_event_cb(btn_test_api, btn_test_api_cb, LV_EVENT_CLICKED, NULL);
+
+    lbl_test_api_btn = lv_label_create(btn_test_api);
+    lv_obj_center(lbl_test_api_btn);
+    lv_label_set_text(lbl_test_api_btn, LV_SYMBOL_REFRESH " TEST API");
+    lv_obj_set_style_text_color(lbl_test_api_btn, lv_color_hex(COLOR_CYAN_TEXT), 0);
+    lv_obj_set_style_text_font(lbl_test_api_btn, &lv_font_montserrat_14, 0);
+
+    btn_default_api = lv_button_create(card_super_api);
+    lv_obj_set_pos(btn_default_api, 310, 128);
+    lv_obj_set_size(btn_default_api, 124, 36);
+    lv_obj_set_style_bg_color(btn_default_api, lv_color_hex(0x451A03), 0);
+    lv_obj_set_style_border_color(btn_default_api, lv_color_hex(COLOR_AMBER_STATUS), 0);
+    lv_obj_set_style_border_width(btn_default_api, 1, 0);
+    lv_obj_set_style_radius(btn_default_api, 6, 0);
+    lv_obj_add_event_cb(btn_default_api, btn_default_api_cb, LV_EVENT_CLICKED, NULL);
+
+    lbl_default_api_btn = lv_label_create(btn_default_api);
+    lv_obj_center(lbl_default_api_btn);
+    lv_label_set_text(lbl_default_api_btn, LV_SYMBOL_HOME " DEFAULT");
+    lv_obj_set_style_text_color(lbl_default_api_btn, lv_color_hex(COLOR_AMBER_STATUS), 0);
+    lv_obj_set_style_text_font(lbl_default_api_btn, &lv_font_montserrat_14, 0);
+
+    lbl_api_feedback = lv_label_create(card_super_api);
+    lv_obj_set_pos(lbl_api_feedback, 0, 172);
+    lv_obj_set_width(lbl_api_feedback, 434);
+    lv_label_set_long_mode(lbl_api_feedback, LV_LABEL_LONG_MODE_WRAP);
+    lv_label_set_text(lbl_api_feedback, "Status: Siap mengubah endpoint API jika server utama bermasalah.");
+    lv_obj_set_style_text_color(lbl_api_feedback, lv_color_hex(COLOR_CYAN_TEXT), 0);
+    lv_obj_set_style_text_font(lbl_api_feedback, &lv_font_montserrat_12, 0);
+
+    /* ====================================================================== */
+    /* SUPER TAB 2: IDENTITAS PERANGKAT & KEAMANAN PIN                        */
+    /* ====================================================================== */
+    lv_obj_set_style_pad_all(tab_super_identitas, 8, 0);
+    lv_obj_set_style_pad_row(tab_super_identitas, 10, 0);
+    lv_obj_set_flex_flow(tab_super_identitas, LV_FLEX_FLOW_COLUMN);
+    lv_obj_add_flag(tab_super_identitas, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_scroll_dir(tab_super_identitas, LV_DIR_VER);
+    lv_obj_set_scrollbar_mode(tab_super_identitas, LV_SCROLLBAR_MODE_AUTO);
+
+    card_sistem_dev = lv_obj_create(tab_super_identitas);
+    lv_obj_set_size(card_sistem_dev, 456, 218);
+    lv_obj_set_style_radius(card_sistem_dev, 10, 0);
+    lv_obj_set_style_pad_all(card_sistem_dev, 10, 0);
+    lv_obj_remove_flag(card_sistem_dev, LV_OBJ_FLAG_SCROLLABLE);
+
+    lbl_sec_dev_t = lv_label_create(card_sistem_dev);
+    lv_obj_set_pos(lbl_sec_dev_t, 0, 0);
+    lv_label_set_text(lbl_sec_dev_t, "2. IDENTITAS PERANGKAT & KEAMANAN PIN");
+    lv_obj_set_style_text_color(lbl_sec_dev_t, lv_color_hex(COLOR_AMBER_STATUS), 0);
+    lv_obj_set_style_text_font(lbl_sec_dev_t, &lv_font_montserrat_14, 0);
+
+    /* Baris 1: Kode Device & Nama Device */
+    lbl_dev_code_t = lv_label_create(card_sistem_dev);
+    lv_obj_set_pos(lbl_dev_code_t, 0, 30);
+    lv_label_set_text(lbl_dev_code_t, "Kode:");
+    lv_obj_set_style_text_font(lbl_dev_code_t, &lv_font_montserrat_14, 0);
+
+    ta_device_code = lv_textarea_create(card_sistem_dev);
+    lv_obj_set_pos(ta_device_code, 52, 24);
+    lv_obj_set_size(ta_device_code, 152, 34);
+    lv_textarea_set_placeholder_text(ta_device_code, "GATE-001");
+    lv_textarea_set_max_length(ta_device_code, 23);
+    lv_textarea_set_one_line(ta_device_code, true);
+    lv_obj_add_event_cb(ta_device_code, ta_wifi_focus_cb, LV_EVENT_ALL, NULL);
+
+    lbl_dev_name_t = lv_label_create(card_sistem_dev);
+    lv_obj_set_pos(lbl_dev_name_t, 214, 30);
+    lv_label_set_text(lbl_dev_name_t, "Nama:");
+    lv_obj_set_style_text_font(lbl_dev_name_t, &lv_font_montserrat_14, 0);
+
+    ta_device_name = lv_textarea_create(card_sistem_dev);
+    lv_obj_set_pos(ta_device_name, 266, 24);
+    lv_obj_set_size(ta_device_name, 168, 34);
+    lv_textarea_set_placeholder_text(ta_device_name, "Gate Utama");
+    lv_textarea_set_max_length(ta_device_name, 31);
+    lv_textarea_set_one_line(ta_device_name, true);
+    lv_obj_add_event_cb(ta_device_name, ta_wifi_focus_cb, LV_EVENT_ALL, NULL);
+
+    /* Baris 2: PIN Device (1234) & PIN Super Admin (2001) */
+    lbl_admin_pin_t = lv_label_create(card_sistem_dev);
+    lv_obj_set_pos(lbl_admin_pin_t, 0, 72);
+    lv_label_set_text(lbl_admin_pin_t, "PIN Dev:");
+    lv_obj_set_style_text_font(lbl_admin_pin_t, &lv_font_montserrat_14, 0);
+
+    ta_admin_pin = lv_textarea_create(card_sistem_dev);
+    lv_obj_set_pos(ta_admin_pin, 72, 66);
+    lv_obj_set_size(ta_admin_pin, 132, 34);
+    lv_textarea_set_password_mode(ta_admin_pin, true);
+    lv_textarea_set_placeholder_text(ta_admin_pin, "1234");
+    lv_textarea_set_max_length(ta_admin_pin, 8);
+    lv_textarea_set_one_line(ta_admin_pin, true);
+    lv_obj_add_event_cb(ta_admin_pin, ta_wifi_focus_cb, LV_EVENT_ALL, NULL);
+
+    lbl_super_pin_t = lv_label_create(card_sistem_dev);
+    lv_obj_set_pos(lbl_super_pin_t, 214, 72);
+    lv_label_set_text(lbl_super_pin_t, "PIN SA:");
+    lv_obj_set_style_text_font(lbl_super_pin_t, &lv_font_montserrat_14, 0);
+
+    ta_super_pin = lv_textarea_create(card_sistem_dev);
+    lv_obj_set_pos(ta_super_pin, 276, 66);
+    lv_obj_set_size(ta_super_pin, 158, 34);
+    lv_textarea_set_password_mode(ta_super_pin, true);
+    lv_textarea_set_placeholder_text(ta_super_pin, "2001");
+    lv_textarea_set_max_length(ta_super_pin, 8);
+    lv_textarea_set_one_line(ta_super_pin, true);
+    lv_obj_add_event_cb(ta_super_pin, ta_wifi_focus_cb, LV_EVENT_ALL, NULL);
+
+    /* Baris 3: Tombol Simpan & Registrasi */
+    btn_save_device = lv_button_create(card_sistem_dev);
+    lv_obj_set_pos(btn_save_device, 0, 112);
+    lv_obj_set_size(btn_save_device, 434, 38);
+    lv_obj_set_style_bg_color(btn_save_device, lv_color_hex(0x064E3B), 0);
+    lv_obj_set_style_border_color(btn_save_device, lv_color_hex(COLOR_GREEN_STATUS), 0);
+    lv_obj_set_style_border_width(btn_save_device, 1, 0);
+    lv_obj_set_style_radius(btn_save_device, 6, 0);
+    lv_obj_add_event_cb(btn_save_device, btn_save_device_cb, LV_EVENT_CLICKED, NULL);
+
+    lbl_save_dev_btn = lv_label_create(btn_save_device);
+    lv_obj_center(lbl_save_dev_btn);
+    lv_label_set_text(lbl_save_dev_btn, LV_SYMBOL_SAVE " SIMPAN IDENTITAS & REGISTRASI SERVER");
+    lv_obj_set_style_text_color(lbl_save_dev_btn, lv_color_hex(COLOR_GREEN_STATUS), 0);
+    lv_obj_set_style_text_font(lbl_save_dev_btn, &lv_font_montserrat_14, 0);
+
+    /* Baris 4: Feedback Status */
+    lbl_device_feedback = lv_label_create(card_sistem_dev);
+    lv_obj_set_pos(lbl_device_feedback, 0, 160);
+    lv_obj_set_width(lbl_device_feedback, 434);
+    lv_label_set_long_mode(lbl_device_feedback, LV_LABEL_LONG_MODE_WRAP);
+    lv_label_set_text(lbl_device_feedback, "Status: Siap");
+    lv_obj_set_style_text_color(lbl_device_feedback, lv_color_hex(COLOR_CYAN_TEXT), 0);
+    lv_obj_set_style_text_font(lbl_device_feedback, &lv_font_montserrat_14, 0);
+
+    /* ====================================================================== */
+    /* SUPER TAB 3: UPDATE FIRMWARE DEVICE (OTA SoftAP)                       */
+    /* ====================================================================== */
+    lv_obj_set_style_pad_all(tab_super_ota, 8, 0);
+    lv_obj_set_style_pad_row(tab_super_ota, 10, 0);
+    lv_obj_set_flex_flow(tab_super_ota, LV_FLEX_FLOW_COLUMN);
+    lv_obj_add_flag(tab_super_ota, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_scroll_dir(tab_super_ota, LV_DIR_VER);
+    lv_obj_set_scrollbar_mode(tab_super_ota, LV_SCROLLBAR_MODE_AUTO);
+
+    card_ota_setup = lv_obj_create(tab_super_ota);
+    lv_obj_set_size(card_ota_setup, 456, 178);
+    lv_obj_set_style_radius(card_ota_setup, 10, 0);
+    lv_obj_set_style_pad_all(card_ota_setup, 10, 0);
+    lv_obj_set_style_border_color(card_ota_setup, lv_color_hex(COLOR_AMBER_STATUS), 0);
+    lv_obj_set_style_border_width(card_ota_setup, 2, 0);
+    lv_obj_remove_flag(card_ota_setup, LV_OBJ_FLAG_SCROLLABLE);
+
+    lbl_sec_ota_t = lv_label_create(card_ota_setup);
+    lv_obj_set_pos(lbl_sec_ota_t, 0, 0);
+    lv_label_set_text(lbl_sec_ota_t, LV_SYMBOL_UPLOAD "  3. UPDATE FIRMWARE DEVICE (OTA)");
+    lv_obj_set_style_text_color(lbl_sec_ota_t, lv_color_hex(COLOR_AMBER_STATUS), 0);
+    lv_obj_set_style_text_font(lbl_sec_ota_t, &lv_font_montserrat_14, 0);
+
+    lbl_ota_desc = lv_label_create(card_ota_setup);
+    lv_obj_set_pos(lbl_ota_desc, 0, 26);
+    lv_obj_set_width(lbl_ota_desc, 434);
+    lv_label_set_long_mode(lbl_ota_desc, LV_LABEL_LONG_MODE_WRAP);
+    lv_label_set_text(lbl_ota_desc, "Aktifkan Wi-Fi SoftAP lokal untuk update firmware STM32 & ESP32 serta Web Dashboard admin lewat browser HP/Laptop.\nJangan matikan daya saat proses update berlangsung.");
+    lv_obj_set_style_text_color(lbl_ota_desc, lv_color_hex(COLOR_DARK_TEXT_MUTED), 0);
+    lv_obj_set_style_text_font(lbl_ota_desc, &lv_font_montserrat_14, 0);
+
+    btn_start_ota_ap = lv_button_create(card_ota_setup);
+    lv_obj_set_pos(btn_start_ota_ap, 0, 108);
+    lv_obj_set_size(btn_start_ota_ap, 434, 42);
+    lv_obj_set_style_bg_color(btn_start_ota_ap, lv_color_hex(0x78350F), 0);
+    lv_obj_set_style_border_color(btn_start_ota_ap, lv_color_hex(COLOR_AMBER_STATUS), 0);
+    lv_obj_set_style_border_width(btn_start_ota_ap, 1, 0);
+    lv_obj_set_style_radius(btn_start_ota_ap, 6, 0);
+    lv_obj_add_event_cb(btn_start_ota_ap, btn_start_ota_ap_cb, LV_EVENT_CLICKED, NULL);
+
+    lbl_start_ota_btn = lv_label_create(btn_start_ota_ap);
+    lv_obj_center(lbl_start_ota_btn);
+    lv_label_set_text(lbl_start_ota_btn, LV_SYMBOL_WIFI "  AKTIFKAN MODE WEB SERVER OTA (SoftAP)");
+    lv_obj_set_style_text_color(lbl_start_ota_btn, lv_color_hex(COLOR_AMBER_STATUS), 0);
+    lv_obj_set_style_text_font(lbl_start_ota_btn, &lv_font_montserrat_14, 0);
 }
 
 /**
@@ -1966,21 +2303,17 @@ void GUI_Attendance_ProcessEvent(const ui_event_t *evt)
     }
     else if (evt->type == UI_EVENT_ATTENDANCE_SUCCESS)
     {
-        /* Sukses verifikasi kehadiran dari ESP32 atau database offline MicroSD */
+        /* Sukses verifikasi kehadiran dari server atau database offline MicroSD (jenis absensi diatur server) */
         char msg[72];
-        const char *m_name = GUI_Attendance_GetAttendModeString(g_current_attend_mode);
         if (evt->extra[0] != '\0') {
-            snprintf(msg, sizeof(msg), "[%s] %.48s", m_name, evt->extra);
+            snprintf(msg, sizeof(msg), LV_SYMBOL_OK " %.56s", evt->extra);
         } else {
-            snprintf(msg, sizeof(msg), "[%s] AKSES DITERIMA", m_name);
+            snprintf(msg, sizeof(msg), LV_SYMBOL_OK " ABSENSI BERHASIL");
         }
         lv_label_set_text(lbl_status, msg);
         lv_obj_set_style_text_color(lbl_status, lv_color_hex(COLOR_GREEN_STATUS), 0);
         lv_obj_set_style_border_color(card_hero, lv_color_hex(COLOR_GREEN_STATUS), 0);
         lv_obj_set_style_border_color(box_status, lv_color_hex(COLOR_GREEN_STATUS), 0);
-
-        /* Kembalikan mode ke default MASUK setelah tap berhasil */
-        GUI_Attendance_SetAttendMode(ATTEND_MODE_MASUK);
 
         if (revert_timer) {
             lv_timer_delete(revert_timer);
@@ -2014,9 +2347,6 @@ void GUI_Attendance_ProcessEvent(const ui_event_t *evt)
             lv_obj_set_style_border_color(card_hero, lv_color_hex(COLOR_RED_STATUS), 0);
             lv_obj_set_style_border_color(box_status, lv_color_hex(COLOR_RED_STATUS), 0);
         }
-
-        /* Kembalikan mode ke default MASUK */
-        GUI_Attendance_SetAttendMode(ATTEND_MODE_MASUK);
 
         if (revert_timer) {
             lv_timer_delete(revert_timer);
@@ -2136,6 +2466,30 @@ void GUI_Attendance_ProcessEvent(const ui_event_t *evt)
             }
         }
     }
+    else if (evt->type == UI_EVENT_API_STATUS)
+    {
+        bool ok = (evt->status == 1 || evt->status == 2);
+        GUI_Attendance_UpdateBadges(g_clrc663_ready, g_wifi_connected, ok, g_sd_mounted);
+        if (evt->status == 2 || evt->status == 3) {
+            GUI_Attendance_UpdateApiStatus(ok, evt->extra);
+            if (lv_screen_active() == screen_super_admin) {
+                GUI_Attendance_ShowPopup(ok ? "API SERVER TERHUBUNG" : "API SERVER GAGAL",
+                                         evt->extra[0] != '\0' ? evt->extra : (ok ? "Server API merespons normal." : "Gagal menghubungi alamat API."),
+                                         ok);
+            }
+        } else {
+            GUI_Attendance_UpdateApiStatus(ok, NULL);
+        }
+    }
+    else if (evt->type == UI_EVENT_USER_DELETED)
+    {
+        /* Jika sedang membuka tabel user di Pengaturan Device, segarkan otomatis */
+        if (lv_screen_active() == screen_admin && tabview_admin &&
+            lv_tabview_get_tab_active(tabview_admin) == 2 &&
+            cont_users_section && !lv_obj_has_flag(cont_users_section, LV_OBJ_FLAG_HIDDEN)) {
+            GUI_Attendance_RefreshUsersTable();
+        }
+    }
 }
 
 /**
@@ -2149,6 +2503,7 @@ void GUI_Attendance_UpdateClock(const RTC_TimeTypeDef *sTime, const RTC_DateType
                  sTime->Hours, sTime->Minutes, sTime->Seconds);
         if (lbl_clock_main) lv_label_set_text(lbl_clock_main, time_buf);
         if (lbl_admin_clock) lv_label_set_text(lbl_admin_clock, time_buf);
+        if (lbl_super_clock) lv_label_set_text(lbl_super_clock, time_buf);
     }
 
     if (sDate != NULL && lbl_date_val != NULL) {
@@ -2160,9 +2515,9 @@ void GUI_Attendance_UpdateClock(const RTC_TimeTypeDef *sTime, const RTC_DateType
 }
 
 /**
-  * @brief  Perbarui status badge peripheral (RFID, Wi-Fi, MicroSD) secara real-time
+  * @brief  Perbarui status badge peripheral (RFID, Wi-Fi, API, MicroSD) & tombol Reset Mandiri
   */
-void GUI_Attendance_UpdateBadges(bool rfid_ok, bool wifi_ok, bool sd_ok)
+void GUI_Attendance_UpdateBadges(bool rfid_ok, bool wifi_ok, bool api_ok, bool sd_ok)
 {
     /* 1. RFID Status Badge */
     if (badge_rfid != NULL && lbl_badge_rfid != NULL) {
@@ -2194,6 +2549,21 @@ void GUI_Attendance_UpdateBadges(bool rfid_ok, bool wifi_ok, bool sd_ok)
         }
     }
 
+    /* 3. API Status Badge Real-Time (bersebelahan dengan Wi-Fi dan MicroSD) */
+    if (badge_api != NULL && lbl_badge_api != NULL) {
+        if (wifi_ok && api_ok) {
+            lv_obj_set_style_bg_color(badge_api, lv_color_hex(0x064E3B), 0);
+            lv_obj_set_style_border_color(badge_api, lv_color_hex(COLOR_GREEN_STATUS), 0);
+            lv_label_set_text(lbl_badge_api, "API: OK");
+            lv_obj_set_style_text_color(lbl_badge_api, lv_color_hex(COLOR_GREEN_STATUS), 0);
+        } else {
+            lv_obj_set_style_bg_color(badge_api, lv_color_hex(0x450A0A), 0);
+            lv_obj_set_style_border_color(badge_api, lv_color_hex(COLOR_RED_STATUS), 0);
+            lv_label_set_text(lbl_badge_api, "API: ERR");
+            lv_obj_set_style_text_color(lbl_badge_api, lv_color_hex(COLOR_RED_STATUS), 0);
+        }
+    }
+
     if (lbl_wifi_feedback != NULL) {
         if (wifi_ok) {
             lv_label_set_text(lbl_wifi_feedback, "Status Wi-Fi: Terhubung ke AP [OK]");
@@ -2204,7 +2574,20 @@ void GUI_Attendance_UpdateBadges(bool rfid_ok, bool wifi_ok, bool sd_ok)
         }
     }
 
-    /* 3. MicroSD Card Status Badge Real-Time */
+    if (lbl_super_api_status != NULL) {
+        if (wifi_ok && api_ok) {
+            lv_label_set_text(lbl_super_api_status, "Status API: TERHUBUNG [API OK]");
+            lv_obj_set_style_text_color(lbl_super_api_status, lv_color_hex(COLOR_GREEN_STATUS), 0);
+        } else if (!wifi_ok) {
+            lv_label_set_text(lbl_super_api_status, "Status API: Menunggu Koneksi Wi-Fi...");
+            lv_obj_set_style_text_color(lbl_super_api_status, lv_color_hex(COLOR_AMBER_STATUS), 0);
+        } else {
+            lv_label_set_text(lbl_super_api_status, "Status API: TIDAK TERHUBUNG [API ERR]");
+            lv_obj_set_style_text_color(lbl_super_api_status, lv_color_hex(COLOR_RED_STATUS), 0);
+        }
+    }
+
+    /* 4. MicroSD Card Status Badge Real-Time */
     if (badge_sd != NULL && lbl_badge_sd != NULL) {
         if (sd_ok) {
             lv_obj_set_style_bg_color(badge_sd, lv_color_hex(0x064E3B), 0);
@@ -2218,15 +2601,44 @@ void GUI_Attendance_UpdateBadges(bool rfid_ok, bool wifi_ok, bool sd_ok)
             lv_obj_set_style_text_color(lbl_badge_sd, lv_color_hex(COLOR_RED_STATUS), 0);
         }
     }
+
+    /* 5. Tampilkan Tombol Reset Mandiri pada layar depan jika ada kendala Wi-Fi, SD, RFID, atau API */
+    bool has_issue = (!rfid_ok || !wifi_ok || !sd_ok || !api_ok);
+    if (btn_main_reset != NULL && lbl_main_issue != NULL) {
+        if (has_issue) {
+            int issue_cnt = (!rfid_ok ? 1 : 0) + (!sd_ok ? 1 : 0) + (!wifi_ok ? 1 : 0) + ((wifi_ok && !api_ok) ? 1 : 0);
+            if (issue_cnt > 1) {
+                char issue_buf[48] = "Kendala:";
+                if (!rfid_ok) strncat(issue_buf, " RFID", sizeof(issue_buf) - strlen(issue_buf) - 1);
+                if (!sd_ok)   strncat(issue_buf, " SD",   sizeof(issue_buf) - strlen(issue_buf) - 1);
+                if (!wifi_ok) strncat(issue_buf, " WIFI", sizeof(issue_buf) - strlen(issue_buf) - 1);
+                else if (!api_ok) strncat(issue_buf, " API", sizeof(issue_buf) - strlen(issue_buf) - 1);
+                lv_label_set_text(lbl_main_issue, issue_buf);
+            } else if (!rfid_ok) {
+                lv_label_set_text(lbl_main_issue, "Modul RFID Gagal");
+            } else if (!sd_ok) {
+                lv_label_set_text(lbl_main_issue, "MicroSD Gagal Dibaca");
+            } else if (!wifi_ok) {
+                lv_label_set_text(lbl_main_issue, "Wi-Fi Belum Tersambung");
+            } else {
+                lv_label_set_text(lbl_main_issue, "API Server Bermasalah");
+            }
+            lv_obj_remove_flag(lbl_main_issue, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_remove_flag(btn_main_reset, LV_OBJ_FLAG_HIDDEN);
+        } else {
+            lv_obj_add_flag(lbl_main_issue, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_add_flag(btn_main_reset, LV_OBJ_FLAG_HIDDEN);
+        }
+    }
 }
 
 /**
-  * @brief  Deteksi sentuhan tahan pojok bawah kanan layar selama 3 detik untuk masuk ke menu admin
+  * @brief  Deteksi sentuhan tahan pojok bawah kanan layar selama 3 detik untuk masuk ke menu PIN pengaturan
   */
 void GUI_Attendance_CheckCornerTouch(uint16_t x, uint16_t y)
 {
-    /* Pojok bawah kanan: X > 360, Y > 220 pada layar utama */
-    if (lv_screen_active() == screen_main && x > 360 && y > 220)
+    /* Pojok bawah kanan: X > 400, Y > 270 pada layar utama (tidak bertabrakan dengan tombol Reset Device) */
+    if (lv_screen_active() == screen_main && x > 400 && y > 270)
     {
         if (!corner_touching)
         {
@@ -2289,14 +2701,9 @@ void GUI_Attendance_CheckSleep(void)
     uint32_t now = HAL_GetTick();
     uint32_t idle_ms = now - g_last_activity_tick;
 
-    /* Auto-reset mode presensi ke MASUK jika sudah 20 detik tidak ada tap */
-    if (g_current_attend_mode != ATTEND_MODE_MASUK && (now - s_mode_select_tick > 20000)) {
-        GUI_Attendance_SetAttendMode(ATTEND_MODE_MASUK);
-    }
-
-    /* 1. Auto-timeout Halaman Admin & Halaman PIN: 30 detik tanpa aktivitas sentuh */
+    /* 1. Auto-timeout Halaman Pengaturan (Device / Super Admin / PIN): 30 detik tanpa aktivitas sentuh */
     lv_obj_t *act_scr = lv_screen_active();
-    if (act_scr == screen_admin || act_scr == screen_password) {
+    if (act_scr == screen_admin || act_scr == screen_super_admin || act_scr == screen_password) {
         if (idle_ms >= 30000) {
             /* Sembunyikan keyboard virtual jika terbuka */
             if (kb_wifi) lv_obj_add_flag(kb_wifi, LV_OBJ_FLAG_HIDDEN);
@@ -2308,7 +2715,7 @@ void GUI_Attendance_CheckSleep(void)
             /* Reset timer aktivitas agar tidak langsung memicu sleep display */
             g_last_activity_tick = now;
             /* Tampilkan notifikasi popup timeout demi keamanan */
-            GUI_Attendance_ShowPopup("SESI ADMIN BERAKHIR", "Otomatis kembali ke menu absensi karena tidak ada interaksi selama 30 detik.", true);
+            GUI_Attendance_ShowPopup("SESI PENGATURAN BERAKHIR", "Otomatis kembali ke menu absensi karena tidak ada interaksi selama 30 detik.", true);
             return;
         }
     }
@@ -2317,7 +2724,7 @@ void GUI_Attendance_CheckSleep(void)
     if (g_screen_timeout_sec > 0 && !g_screen_is_sleeping) {
         if (idle_ms >= (g_screen_timeout_sec * 1000)) {
             g_screen_is_sleeping = true;
-            if (act_scr == screen_admin || act_scr == screen_password) {
+            if (act_scr == screen_admin || act_scr == screen_super_admin || act_scr == screen_password) {
                 if (kb_wifi) lv_obj_add_flag(kb_wifi, LV_OBJ_FLAG_HIDDEN);
                 g_pin_len = 0;
                 g_entered_pin[0] = '\0';
@@ -2556,7 +2963,6 @@ static void apply_theme(bool is_dark)
     /* 1. Layar Utama */
     if (screen_main) lv_obj_set_style_bg_color(screen_main, lv_color_hex(c_bg), 0);
     if (header_main) lv_obj_set_style_bg_color(header_main, lv_color_hex(is_dark ? 0x111827 : 0xFFFFFF), 0);
-    if (lbl_header_title) lv_obj_set_style_text_color(lbl_header_title, lv_color_hex(c_text_pri), 0);
 
     if (card_hero) {
         lv_obj_set_style_bg_color(card_hero, lv_color_hex(c_card), 0);
@@ -2581,10 +2987,11 @@ static void apply_theme(bool is_dark)
         lv_obj_set_style_bg_color(card_summary, lv_color_hex(c_card), 0);
         lv_obj_set_style_border_color(card_summary, lv_color_hex(c_border), 0);
     }
-    if (lbl_sum_title) lv_obj_set_style_text_color(lbl_sum_title, lv_color_hex(COLOR_CYAN_TEXT), 0);
-    update_attend_mode_buttons_ui();
-    if (lbl_date_title) lv_obj_set_style_text_color(lbl_date_title, lv_color_hex(c_text_mut), 0);
+    if (div_summary_line) lv_obj_set_style_bg_color(div_summary_line, lv_color_hex(c_border), 0);
+    if (lbl_clock_tz) lv_obj_set_style_text_color(lbl_clock_tz, lv_color_hex(c_text_mut), 0);
     if (lbl_date_val) lv_obj_set_style_text_color(lbl_date_val, lv_color_hex(c_text_pri), 0);
+    if (lbl_device_title) lv_obj_set_style_text_color(lbl_device_title, lv_color_hex(c_text_mut), 0);
+    if (lbl_device_name_main) lv_obj_set_style_text_color(lbl_device_name_main, lv_color_hex(is_dark ? COLOR_CYAN_TEXT : COLOR_CYAN_ACCENT), 0);
 
     /* 2. Layar Password (PIN Screen) */
     if (screen_password) lv_obj_set_style_bg_color(screen_password, lv_color_hex(c_bg), 0);
@@ -2621,7 +3028,7 @@ static void apply_theme(bool is_dark)
         }
     }
 
-    /* 3. Layar Admin */
+    /* 3. Layar Pengaturan Device & Super Admin */
     if (screen_admin) lv_obj_set_style_bg_color(screen_admin, lv_color_hex(c_bg), 0);
     if (header_admin) lv_obj_set_style_bg_color(header_admin, lv_color_hex(is_dark ? 0x111827 : 0xFFFFFF), 0);
     if (lbl_admin_title) lv_obj_set_style_text_color(lbl_admin_title, lv_color_hex(c_text_pri), 0);
@@ -2634,17 +3041,40 @@ static void apply_theme(bool is_dark)
         update_admin_tab_styles(is_dark);
     }
 
+    if (screen_super_admin) lv_obj_set_style_bg_color(screen_super_admin, lv_color_hex(c_bg), 0);
+    if (header_super) lv_obj_set_style_bg_color(header_super, lv_color_hex(is_dark ? 0x111827 : 0xFFFFFF), 0);
+    if (btn_super_back) {
+        lv_obj_set_style_bg_color(btn_super_back, lv_color_hex(c_btn_bg), 0);
+        lv_obj_set_style_border_color(btn_super_back, lv_color_hex(COLOR_AMBER_STATUS), 0);
+    }
+    if (tabview_super) {
+        lv_obj_set_style_bg_color(tabview_super, lv_color_hex(c_bg), 0);
+        update_super_tab_styles(is_dark);
+    }
+    if (card_super_api) {
+        lv_obj_set_style_bg_color(card_super_api, lv_color_hex(c_card), 0);
+        lv_obj_set_style_border_color(card_super_api, lv_color_hex(c_border), 0);
+    }
+    if (lbl_api_url_t) lv_obj_set_style_text_color(lbl_api_url_t, lv_color_hex(c_text_pri), 0);
+    if (lbl_api_hint) lv_obj_set_style_text_color(lbl_api_hint, lv_color_hex(c_text_mut), 0);
+    if (ta_api_url) {
+        lv_obj_set_style_bg_color(ta_api_url, lv_color_hex(c_btn_bg), 0);
+        lv_obj_set_style_border_color(ta_api_url, lv_color_hex(c_border), 0);
+        lv_obj_set_style_text_color(ta_api_url, lv_color_hex(c_text_pri), 0);
+    }
+
     /* ====================================================================== */
-    /* TAB 1: SISTEM (CARD 1, CARD 2, CARD 3)                                 */
+    /* SUPER ADMIN: IDENTITAS & PIN                                           */
     /* ====================================================================== */
     if (card_sistem_dev) {
         lv_obj_set_style_bg_color(card_sistem_dev, lv_color_hex(c_card), 0);
         lv_obj_set_style_border_color(card_sistem_dev, lv_color_hex(c_border), 0);
     }
-    if (lbl_sec_dev_t) lv_obj_set_style_text_color(lbl_sec_dev_t, lv_color_hex(COLOR_CYAN_TEXT), 0);
+    if (lbl_sec_dev_t) lv_obj_set_style_text_color(lbl_sec_dev_t, lv_color_hex(COLOR_AMBER_STATUS), 0);
     if (lbl_dev_code_t) lv_obj_set_style_text_color(lbl_dev_code_t, lv_color_hex(c_text_pri), 0);
     if (lbl_dev_name_t) lv_obj_set_style_text_color(lbl_dev_name_t, lv_color_hex(c_text_pri), 0);
     if (lbl_admin_pin_t) lv_obj_set_style_text_color(lbl_admin_pin_t, lv_color_hex(c_text_pri), 0);
+    if (lbl_super_pin_t) lv_obj_set_style_text_color(lbl_super_pin_t, lv_color_hex(c_text_pri), 0);
     if (ta_device_code) {
         lv_obj_set_style_bg_color(ta_device_code, lv_color_hex(c_btn_bg), 0);
         lv_obj_set_style_border_color(ta_device_code, lv_color_hex(c_border), 0);
@@ -2659,6 +3089,11 @@ static void apply_theme(bool is_dark)
         lv_obj_set_style_bg_color(ta_admin_pin, lv_color_hex(c_btn_bg), 0);
         lv_obj_set_style_border_color(ta_admin_pin, lv_color_hex(c_border), 0);
         lv_obj_set_style_text_color(ta_admin_pin, lv_color_hex(c_text_pri), 0);
+    }
+    if (ta_super_pin) {
+        lv_obj_set_style_bg_color(ta_super_pin, lv_color_hex(c_btn_bg), 0);
+        lv_obj_set_style_border_color(ta_super_pin, lv_color_hex(c_border), 0);
+        lv_obj_set_style_text_color(ta_super_pin, lv_color_hex(c_text_pri), 0);
     }
 
     if (card_sistem_disp) {
@@ -2977,6 +3412,43 @@ static void update_admin_tab_styles(bool is_dark)
     }
 }
 
+static void update_super_tab_styles(bool is_dark)
+{
+    if (tabview_super == NULL) return;
+    lv_obj_t * tab_bar = lv_tabview_get_tab_bar(tabview_super);
+    if (tab_bar == NULL) return;
+
+    uint32_t bar_bg = is_dark ? 0x0F172A : 0xE2E8F0;
+    lv_obj_set_style_bg_color(tab_bar, lv_color_hex(bar_bg), 0);
+    lv_obj_set_style_pad_all(tab_bar, 2, 0);
+
+    uint32_t count = lv_obj_get_child_count(tab_bar);
+    for (uint32_t i = 0; i < count; i++) {
+        lv_obj_t * btn = lv_obj_get_child(tab_bar, i);
+        if (btn == NULL) continue;
+
+        lv_obj_set_style_radius(btn, 6, 0);
+        lv_obj_set_style_pad_ver(btn, 4, 0);
+        lv_obj_set_style_pad_hor(btn, 4, 0);
+        lv_obj_set_style_text_font(btn, &lv_font_montserrat_14, 0);
+
+        if (is_dark) {
+            lv_obj_set_style_bg_color(btn, lv_color_hex(0x1E293B), LV_STATE_DEFAULT);
+            lv_obj_set_style_text_color(btn, lv_color_hex(0x94A3B8), LV_STATE_DEFAULT);
+            lv_obj_set_style_border_color(btn, lv_color_hex(0x334155), LV_STATE_DEFAULT);
+        } else {
+            lv_obj_set_style_bg_color(btn, lv_color_hex(0xF1F5F9), LV_STATE_DEFAULT);
+            lv_obj_set_style_text_color(btn, lv_color_hex(0x475569), LV_STATE_DEFAULT);
+            lv_obj_set_style_border_color(btn, lv_color_hex(0xCBD5E1), LV_STATE_DEFAULT);
+        }
+        lv_obj_set_style_border_width(btn, 1, LV_STATE_DEFAULT);
+
+        lv_obj_set_style_bg_color(btn, lv_color_hex(0xD97706), LV_STATE_CHECKED);
+        lv_obj_set_style_text_color(btn, lv_color_hex(0xFFFFFF), LV_STATE_CHECKED);
+        lv_obj_set_style_border_color(btn, lv_color_hex(COLOR_AMBER_STATUS), LV_STATE_CHECKED);
+    }
+}
+
 /* ========================================================================== */
 /*                              STATIC CALLBACKS                              */
 /* ========================================================================== */
@@ -2985,7 +3457,7 @@ static void revert_standby_cb(lv_timer_t * t)
 {
     LV_UNUSED(t);
     if (lbl_status) {
-        lv_label_set_text(lbl_status, "Siap Merekam Kehadiran Anda");
+        lv_label_set_text(lbl_status, "Siap Merekam Kehadiran");
         lv_obj_set_style_text_color(lbl_status, lv_color_hex(COLOR_CYAN_TEXT), 0);
     }
     if (lbl_uid) {
@@ -3114,42 +3586,207 @@ static void btn_keypad_click_cb(lv_event_t * e)
     }
     lv_label_set_text(lbl_pin_display, mask_str);
 
-    /* Cek jika sudah memasukkan digit yang cukup */
-    const char *target_pin = (g_app_settings.admin_pin[0] != '\0') ? g_app_settings.admin_pin : "1234";
-    size_t target_len = strlen(target_pin);
-    if (g_pin_len >= target_len) {
-        if (strcmp(g_entered_pin, target_pin) == 0) {
-            /* PIN Benar! */
-            HAL_GPIO_WritePin(OUTPUT_BUZZER_GPIO_Port, OUTPUT_BUZZER_Pin, GPIO_PIN_SET);
-            osDelay(40);
-            HAL_GPIO_WritePin(OUTPUT_BUZZER_GPIO_Port, OUTPUT_BUZZER_Pin, GPIO_PIN_RESET);
-            osDelay(40);
-            HAL_GPIO_WritePin(OUTPUT_BUZZER_GPIO_Port, OUTPUT_BUZZER_Pin, GPIO_PIN_SET);
-            osDelay(40);
-            HAL_GPIO_WritePin(OUTPUT_BUZZER_GPIO_Port, OUTPUT_BUZZER_Pin, GPIO_PIN_RESET);
+    /* Cek apakah PIN cocok dengan PIN Device (default 1234) atau PIN Super Admin (default 2001) */
+    const char *device_pin = (g_app_settings.admin_pin[0] != '\0') ? g_app_settings.admin_pin : DEFAULT_DEVICE_PIN;
+    const char *super_pin  = (g_app_settings.super_admin_pin[0] != '\0') ? g_app_settings.super_admin_pin : DEFAULT_SUPER_ADMIN_PIN;
+    size_t dev_len   = strlen(device_pin);
+    size_t super_len = strlen(super_pin);
+    size_t max_len   = (dev_len > super_len) ? dev_len : super_len;
 
-            g_pin_len = 0;
-            g_entered_pin[0] = '\0';
-            lv_screen_load(screen_admin);
-            Watchdog_KickDirect();
-            GUI_Attendance_UpdatePendingCount(Storage_GetPendingCount());
-            Watchdog_KickDirect();
-        } else {
-            /* PIN Salah! */
-            HAL_GPIO_WritePin(OUTPUT_BUZZER_GPIO_Port, OUTPUT_BUZZER_Pin, GPIO_PIN_SET);
-            osDelay(250);
-            HAL_GPIO_WritePin(OUTPUT_BUZZER_GPIO_Port, OUTPUT_BUZZER_Pin, GPIO_PIN_RESET);
+    if (strcmp(g_entered_pin, super_pin) == 0) {
+        /* PIN Super Admin Benar! (3x beep singkat) */
+        HAL_GPIO_WritePin(OUTPUT_BUZZER_GPIO_Port, OUTPUT_BUZZER_Pin, GPIO_PIN_SET);
+        osDelay(40);
+        HAL_GPIO_WritePin(OUTPUT_BUZZER_GPIO_Port, OUTPUT_BUZZER_Pin, GPIO_PIN_RESET);
+        osDelay(40);
+        HAL_GPIO_WritePin(OUTPUT_BUZZER_GPIO_Port, OUTPUT_BUZZER_Pin, GPIO_PIN_SET);
+        osDelay(40);
+        HAL_GPIO_WritePin(OUTPUT_BUZZER_GPIO_Port, OUTPUT_BUZZER_Pin, GPIO_PIN_RESET);
 
-            GUI_Attendance_ShowPopup("AKSES DITOLAK", "PIN yang Anda masukkan salah!\nAkses ke menu admin ditolak.", false);
-            lv_label_set_text(lbl_pin_feedback, "PIN SALAH! KEMBALI KE MENU UTAMA...");
-            g_pin_len = 0;
-            g_entered_pin[0] = '\0';
-
-            /* Kembali ke main screen setelah 1.5 detik */
-            if (pwd_err_timer) lv_timer_delete(pwd_err_timer);
-            pwd_err_timer = lv_timer_create(pwd_err_timeout_cb, 1500, NULL);
-            lv_timer_set_repeat_count(pwd_err_timer, 1);
+        g_pin_len = 0;
+        g_entered_pin[0] = '\0';
+        if (ta_api_url && g_app_settings.api_url[0] != '\0') {
+            lv_textarea_set_text(ta_api_url, g_app_settings.api_url);
         }
+        if (ta_device_code && g_app_settings.device_code[0] != '\0') {
+            lv_textarea_set_text(ta_device_code, g_app_settings.device_code);
+        }
+        if (ta_device_name && g_app_settings.device_name[0] != '\0') {
+            lv_textarea_set_text(ta_device_name, g_app_settings.device_name);
+        }
+        if (ta_admin_pin && g_app_settings.admin_pin[0] != '\0') {
+            lv_textarea_set_text(ta_admin_pin, g_app_settings.admin_pin);
+        }
+        if (ta_super_pin && g_app_settings.super_admin_pin[0] != '\0') {
+            lv_textarea_set_text(ta_super_pin, g_app_settings.super_admin_pin);
+        }
+        GUI_Attendance_UpdateBadges(g_clrc663_ready, g_wifi_connected, g_api_ok, g_sd_mounted);
+        lv_screen_load(screen_super_admin);
+        Watchdog_KickDirect();
+    } else if (strcmp(g_entered_pin, device_pin) == 0) {
+        /* PIN Pengaturan Device Benar! */
+        HAL_GPIO_WritePin(OUTPUT_BUZZER_GPIO_Port, OUTPUT_BUZZER_Pin, GPIO_PIN_SET);
+        osDelay(40);
+        HAL_GPIO_WritePin(OUTPUT_BUZZER_GPIO_Port, OUTPUT_BUZZER_Pin, GPIO_PIN_RESET);
+        osDelay(40);
+        HAL_GPIO_WritePin(OUTPUT_BUZZER_GPIO_Port, OUTPUT_BUZZER_Pin, GPIO_PIN_SET);
+        osDelay(40);
+        HAL_GPIO_WritePin(OUTPUT_BUZZER_GPIO_Port, OUTPUT_BUZZER_Pin, GPIO_PIN_RESET);
+
+        g_pin_len = 0;
+        g_entered_pin[0] = '\0';
+        lv_screen_load(screen_admin);
+        Watchdog_KickDirect();
+        GUI_Attendance_UpdatePendingCount(Storage_GetPendingCount());
+        Watchdog_KickDirect();
+    } else if (g_pin_len >= max_len) {
+        /* PIN Salah! */
+        HAL_GPIO_WritePin(OUTPUT_BUZZER_GPIO_Port, OUTPUT_BUZZER_Pin, GPIO_PIN_SET);
+        osDelay(250);
+        HAL_GPIO_WritePin(OUTPUT_BUZZER_GPIO_Port, OUTPUT_BUZZER_Pin, GPIO_PIN_RESET);
+
+        GUI_Attendance_ShowPopup("AKSES DITOLAK", "PIN yang Anda masukkan salah!\nAkses ke menu pengaturan ditolak.", false);
+        lv_label_set_text(lbl_pin_feedback, "PIN SALAH! KEMBALI KE MENU UTAMA...");
+        g_pin_len = 0;
+        g_entered_pin[0] = '\0';
+
+        /* Kembali ke main screen setelah 1.5 detik */
+        if (pwd_err_timer) lv_timer_delete(pwd_err_timer);
+        pwd_err_timer = lv_timer_create(pwd_err_timeout_cb, 1500, NULL);
+        lv_timer_set_repeat_count(pwd_err_timer, 1);
+    }
+}
+
+static void btn_main_reset_cb(lv_event_t * e)
+{
+    LV_UNUSED(e);
+    GUI_Attendance_NotifyActivity();
+
+    if (lbl_status) {
+        lv_label_set_text(lbl_status, "Merestart Perangkat...");
+        lv_obj_set_style_text_color(lbl_status, lv_color_hex(COLOR_AMBER_STATUS), 0);
+    }
+    if (lbl_main_issue) {
+        lv_label_set_text(lbl_main_issue, "Merestart sistem...");
+        lv_obj_set_style_text_color(lbl_main_issue, lv_color_hex(COLOR_AMBER_STATUS), 0);
+    }
+    GUI_Attendance_ShowPopup("RESET PERANGKAT", "Memulai ulang STM32 & ESP32 secara mandiri.\nMohon tunggu beberapa detik...", true);
+    Hardware_ResetAll();
+}
+
+static void btn_super_back_cb(lv_event_t * e)
+{
+    LV_UNUSED(e);
+    GUI_Attendance_NotifyActivity();
+    if (kb_wifi) lv_obj_add_flag(kb_wifi, LV_OBJ_FLAG_HIDDEN);
+    if (tab_super_api) lv_obj_set_style_pad_bottom(tab_super_api, 8, 0);
+    if (tab_super_identitas) lv_obj_set_style_pad_bottom(tab_super_identitas, 8, 0);
+    lv_screen_load(screen_main);
+}
+
+static void btn_save_api_cb(lv_event_t * e)
+{
+    LV_UNUSED(e);
+    GUI_Attendance_NotifyActivity();
+    if (ta_api_url == NULL) return;
+
+    const char * raw_url = lv_textarea_get_text(ta_api_url);
+    if (raw_url == NULL || strlen(raw_url) < 10 ||
+        (strncmp(raw_url, "http://", 7) != 0 && strncmp(raw_url, "https://", 8) != 0)) {
+        GUI_Attendance_ShowPopup("URL API TIDAK VALID", "Alamat API harus diawali dengan http:// atau https://\nContoh: https://device.dsalute.id/api/v1", false);
+        if (lbl_api_feedback) {
+            lv_label_set_text(lbl_api_feedback, "Error: URL harus diawali http:// atau https://");
+            lv_obj_set_style_text_color(lbl_api_feedback, lv_color_hex(COLOR_RED_STATUS), 0);
+        }
+        return;
+    }
+
+    char clean_url[96];
+    strncpy(clean_url, raw_url, sizeof(clean_url) - 1);
+    clean_url[sizeof(clean_url) - 1] = '\0';
+    size_t len = strlen(clean_url);
+    while (len > 0 && (clean_url[len - 1] == ' ' || clean_url[len - 1] == '/' ||
+                       clean_url[len - 1] == '\r' || clean_url[len - 1] == '\n')) {
+        clean_url[--len] = '\0';
+    }
+
+    strncpy(g_app_settings.api_url, clean_url, sizeof(g_app_settings.api_url) - 1);
+    g_app_settings.api_url[sizeof(g_app_settings.api_url) - 1] = '\0';
+    App_Settings_Save(&g_app_settings);
+
+    lv_textarea_set_text(ta_api_url, g_app_settings.api_url);
+    if (lbl_info_api_info) {
+        lv_label_set_text_fmt(lbl_info_api_info, "- API: %s", g_app_settings.api_url);
+    }
+
+    /* Kirim alamat API baru ke ESP32 untuk disimpan ke NVS & diuji langsung */
+    esp_tx_item_t item = {0};
+    snprintf(item.payload, sizeof(item.payload), "CMD:SET_API_URL:%.95s\n", g_app_settings.api_url);
+    osMessageQueuePut(espTxQueueHandle, &item, 0, 50);
+
+    if (kb_wifi) lv_obj_add_flag(kb_wifi, LV_OBJ_FLAG_HIDDEN);
+    if (tab_super_api) lv_obj_set_style_pad_bottom(tab_super_api, 8, 0);
+
+    HAL_GPIO_WritePin(OUTPUT_BUZZER_GPIO_Port, OUTPUT_BUZZER_Pin, GPIO_PIN_SET);
+    osDelay(50);
+    HAL_GPIO_WritePin(OUTPUT_BUZZER_GPIO_Port, OUTPUT_BUZZER_Pin, GPIO_PIN_RESET);
+
+    if (lbl_api_feedback) {
+        lv_label_set_text(lbl_api_feedback, "Disimpan ke Flash & NVS! Menguji koneksi ke server API...");
+        lv_obj_set_style_text_color(lbl_api_feedback, lv_color_hex(COLOR_AMBER_STATUS), 0);
+    }
+    GUI_Attendance_ShowPopup("API DISIMPAN", "Alamat API baru tersimpan.\nSedang menguji koneksi ke server...", true);
+}
+
+static void btn_test_api_cb(lv_event_t * e)
+{
+    LV_UNUSED(e);
+    GUI_Attendance_NotifyActivity();
+
+    if (!g_wifi_connected) {
+        GUI_Attendance_ShowPopup("TEST API GAGAL", "Wi-Fi belum terhubung ke jaringan!", false);
+        if (lbl_api_feedback) {
+            lv_label_set_text(lbl_api_feedback, "Gagal: Wi-Fi belum terhubung.");
+            lv_obj_set_style_text_color(lbl_api_feedback, lv_color_hex(COLOR_RED_STATUS), 0);
+        }
+        return;
+    }
+
+    esp_tx_item_t item = {0};
+    snprintf(item.payload, sizeof(item.payload), "CMD:CHECK_API\n");
+    osMessageQueuePut(espTxQueueHandle, &item, 0, 50);
+
+    if (lbl_api_feedback) {
+        lv_label_set_text(lbl_api_feedback, "Menguji endpoint /health.php ke server API...");
+        lv_obj_set_style_text_color(lbl_api_feedback, lv_color_hex(COLOR_AMBER_STATUS), 0);
+    }
+}
+
+static void btn_default_api_cb(lv_event_t * e)
+{
+    LV_UNUSED(e);
+    GUI_Attendance_NotifyActivity();
+    if (ta_api_url) {
+        lv_textarea_set_text(ta_api_url, DEFAULT_API_BASE_URL);
+    }
+    btn_save_api_cb(NULL);
+}
+
+void GUI_Attendance_UpdateApiStatus(bool api_ok, const char *detail_msg)
+{
+    if (lbl_super_api_status) {
+        if (api_ok) {
+            lv_label_set_text(lbl_super_api_status, "Status API: TERHUBUNG [API OK]");
+            lv_obj_set_style_text_color(lbl_super_api_status, lv_color_hex(COLOR_GREEN_STATUS), 0);
+        } else {
+            lv_label_set_text(lbl_super_api_status, "Status API: TIDAK TERHUBUNG [API ERR]");
+            lv_obj_set_style_text_color(lbl_super_api_status, lv_color_hex(COLOR_RED_STATUS), 0);
+        }
+    }
+    if (lbl_api_feedback && detail_msg != NULL && detail_msg[0] != '\0') {
+        lv_label_set_text_fmt(lbl_api_feedback, "Hasil Uji API: %s", detail_msg);
+        lv_obj_set_style_text_color(lbl_api_feedback,
+            lv_color_hex(api_ok ? COLOR_GREEN_STATUS : COLOR_RED_STATUS), 0);
     }
 }
 
@@ -3157,9 +3794,10 @@ static void btn_save_device_cb(lv_event_t * e)
 {
     LV_UNUSED(e);
     GUI_Attendance_NotifyActivity();
-    const char * code = lv_textarea_get_text(ta_device_code);
-    const char * name = lv_textarea_get_text(ta_device_name);
-    const char * pin  = lv_textarea_get_text(ta_admin_pin);
+    const char * code      = lv_textarea_get_text(ta_device_code);
+    const char * name      = lv_textarea_get_text(ta_device_name);
+    const char * pin       = lv_textarea_get_text(ta_admin_pin);
+    const char * super_pin = ta_super_pin ? lv_textarea_get_text(ta_super_pin) : g_app_settings.super_admin_pin;
 
     if (strlen(code) == 0 || strlen(name) == 0) {
         GUI_Attendance_ShowPopup("DATA TIDAK LENGKAP", "Kode Device dan Nama Device tidak boleh kosong!", false);
@@ -3170,21 +3808,35 @@ static void btn_save_device_cb(lv_event_t * e)
         return;
     }
 
-    if (strlen(pin) < 4) {
-        GUI_Attendance_ShowPopup("PIN TIDAK VALID", "PIN Admin minimal harus 4 digit angka!", false);
+    if (strlen(pin) < 4 || strlen(super_pin) < 4) {
+        GUI_Attendance_ShowPopup("PIN TIDAK VALID", "PIN Device dan PIN Super Admin minimal harus 4 digit!", false);
         if (lbl_device_feedback) {
-            lv_label_set_text(lbl_device_feedback, "Peringatan: PIN Admin minimal 4 digit!");
+            lv_label_set_text(lbl_device_feedback, "Peringatan: PIN Device & PIN Super Admin min 4 digit!");
+            lv_obj_set_style_text_color(lbl_device_feedback, lv_color_hex(COLOR_RED_STATUS), 0);
+        }
+        return;
+    }
+
+    if (strcmp(pin, super_pin) == 0) {
+        GUI_Attendance_ShowPopup("PIN BENTROK", "PIN Device dan PIN Super Admin tidak boleh sama!", false);
+        if (lbl_device_feedback) {
+            lv_label_set_text(lbl_device_feedback, "Peringatan: PIN Device & Super Admin harus berbeda!");
             lv_obj_set_style_text_color(lbl_device_feedback, lv_color_hex(COLOR_RED_STATUS), 0);
         }
         return;
     }
 
     strncpy(g_app_settings.device_code, code, sizeof(g_app_settings.device_code) - 1);
+    g_app_settings.device_code[sizeof(g_app_settings.device_code) - 1] = '\0';
     strncpy(g_app_settings.device_name, name, sizeof(g_app_settings.device_name) - 1);
+    g_app_settings.device_name[sizeof(g_app_settings.device_name) - 1] = '\0';
     strncpy(g_app_settings.admin_pin, pin, sizeof(g_app_settings.admin_pin) - 1);
+    g_app_settings.admin_pin[sizeof(g_app_settings.admin_pin) - 1] = '\0';
+    strncpy(g_app_settings.super_admin_pin, super_pin, sizeof(g_app_settings.super_admin_pin) - 1);
+    g_app_settings.super_admin_pin[sizeof(g_app_settings.super_admin_pin) - 1] = '\0';
     App_Settings_Save(&g_app_settings);
 
-    /* Update header title on main screen */
+    /* Update nama device pada tampilan depan */
     GUI_Attendance_UpdateDeviceHeader(name, code);
 
     /* Kirim perintah pendaftaran / registrasi device ke ESP32 */
@@ -3193,6 +3845,7 @@ static void btn_save_device_cb(lv_event_t * e)
     osMessageQueuePut(espTxQueueHandle, &item, 0, 50);
 
     if (kb_wifi) lv_obj_add_flag(kb_wifi, LV_OBJ_FLAG_HIDDEN);
+    if (tab_super_identitas) lv_obj_set_style_pad_bottom(tab_super_identitas, 8, 0);
 
     HAL_GPIO_WritePin(OUTPUT_BUZZER_GPIO_Port, OUTPUT_BUZZER_Pin, GPIO_PIN_SET);
     osDelay(50);
@@ -3379,41 +4032,11 @@ static void dropdown_antipassback_cb(lv_event_t * e)
     }
 }
 
-static const char *s_attend_mode_names[ATTEND_MODE_MAX] = {
-    "MASUK",
-    "ISTIRAHAT MULAI",
-    "ISTIRAHAT SELESAI",
-    "PULANG",
-    "IZIN KELUAR",
-    "IZIN MASUK"
-};
-
 const char* GUI_Attendance_GetAttendModeString(attend_mode_t mode)
 {
-    if (mode < ATTEND_MODE_MAX) {
-        return s_attend_mode_names[mode];
-    }
-    return "MASUK";
-}
-
-static void update_attend_mode_buttons_ui(void)
-{
-    for (int i = 0; i < ATTEND_MODE_MAX; i++) {
-        if (!btn_attend_modes[i]) continue;
-        if (i == (int)g_current_attend_mode) {
-            lv_obj_set_style_bg_color(btn_attend_modes[i], lv_color_hex(0x0E7490), 0);
-            lv_obj_set_style_border_color(btn_attend_modes[i], lv_color_hex(COLOR_CYAN_ACCENT), 0);
-            if (lbl_attend_modes[i]) {
-                lv_obj_set_style_text_color(lbl_attend_modes[i], lv_color_hex(0xFFFFFF), 0);
-            }
-        } else {
-            lv_obj_set_style_bg_color(btn_attend_modes[i], lv_color_hex(0x0B1524), 0);
-            lv_obj_set_style_border_color(btn_attend_modes[i], lv_color_hex(COLOR_DARK_BORDER), 0);
-            if (lbl_attend_modes[i]) {
-                lv_obj_set_style_text_color(lbl_attend_modes[i], lv_color_hex(COLOR_DARK_TEXT_MUTED), 0);
-            }
-        }
-    }
+    LV_UNUSED(mode);
+    /* Penentuan masuk/istirahat/pulang diatur otomatis oleh sistem server */
+    return "AUTO";
 }
 
 attend_mode_t GUI_Attendance_GetAttendMode(void)
@@ -3425,25 +4048,6 @@ void GUI_Attendance_SetAttendMode(attend_mode_t mode)
 {
     if (mode >= ATTEND_MODE_MAX) mode = ATTEND_MODE_MASUK;
     g_current_attend_mode = mode;
-    s_mode_select_tick = HAL_GetTick();
-    update_attend_mode_buttons_ui();
-    if (lbl_status) {
-        if (mode == ATTEND_MODE_MASUK) {
-            lv_label_set_text(lbl_status, "Siap Merekam Kehadiran Anda");
-        } else {
-            char st_buf[64];
-            snprintf(st_buf, sizeof(st_buf), "Mode: %s - Silakan Tap", GUI_Attendance_GetAttendModeString(mode));
-            lv_label_set_text(lbl_status, st_buf);
-        }
-        lv_obj_set_style_text_color(lbl_status, lv_color_hex(COLOR_CYAN_TEXT), 0);
-    }
-}
-
-static void btn_attend_mode_cb(lv_event_t * e)
-{
-    GUI_Attendance_NotifyActivity();
-    attend_mode_t mode = (attend_mode_t)(uintptr_t)lv_event_get_user_data(e);
-    GUI_Attendance_SetAttendMode(mode);
 }
 
 static void btn_refresh_users_cb(lv_event_t * e)
@@ -3558,6 +4162,9 @@ static void btn_start_ota_ap_cb(lv_event_t * e)
     HAL_GPIO_WritePin(OUTPUT_BUZZER_GPIO_Port, OUTPUT_BUZZER_Pin, GPIO_PIN_SET);
     osDelay(60);
     HAL_GPIO_WritePin(OUTPUT_BUZZER_GPIO_Port, OUTPUT_BUZZER_Pin, GPIO_PIN_RESET);
+
+    /* Simpan layar asal agar tombol KELUAR OTA kembali ke Super Admin */
+    s_ota_return_screen = lv_screen_active();
 
     /* Kirim perintah ke ESP32 untuk beralih ke mode Access Point & Jalankan Web Server */
     esp_tx_item_t item = {0};
@@ -3734,6 +4341,8 @@ static void ta_wifi_focus_cb(lv_event_t * e)
         /* Beri ruang scroll ekstra di bawah tab agar textarea paling bawah bisa naik ke atas keyboard */
         if (tab_sistem) lv_obj_set_style_pad_bottom(tab_sistem, 155, 0);
         if (tab_jaringan) lv_obj_set_style_pad_bottom(tab_jaringan, 155, 0);
+        if (tab_super_api) lv_obj_set_style_pad_bottom(tab_super_api, 155, 0);
+        if (tab_super_identitas) lv_obj_set_style_pad_bottom(tab_super_identitas, 155, 0);
 
         lv_keyboard_set_textarea(kb_wifi, ta);
         lv_obj_remove_flag(kb_wifi, LV_OBJ_FLAG_HIDDEN);
@@ -3757,12 +4366,17 @@ static void kb_wifi_event_cb(lv_event_t * e)
         /* Kembalikan padding bawah tab ke ukuran normal setelah keyboard ditutup */
         if (tab_sistem) lv_obj_set_style_pad_bottom(tab_sistem, 8, 0);
         if (tab_jaringan) lv_obj_set_style_pad_bottom(tab_jaringan, 8, 0);
+        if (tab_super_api) lv_obj_set_style_pad_bottom(tab_super_api, 8, 0);
+        if (tab_super_identitas) lv_obj_set_style_pad_bottom(tab_super_identitas, 8, 0);
 
         if (kb_wifi) lv_obj_add_flag(kb_wifi, LV_OBJ_FLAG_HIDDEN);
 
         /* Jika menekan tombol OK (Centang), panggil fungsi simpan sesuai tab/textarea yang sedang diedit */
         if (code == LV_EVENT_READY && active_ta != NULL) {
-            if (active_ta == ta_device_code || active_ta == ta_device_name || active_ta == ta_admin_pin) {
+            if (active_ta == ta_api_url) {
+                btn_save_api_cb(NULL);
+            } else if (active_ta == ta_device_code || active_ta == ta_device_name ||
+                       active_ta == ta_admin_pin || active_ta == ta_super_pin) {
                 btn_save_device_cb(NULL);
             } else if (active_ta == ta_wifi_ssid || active_ta == ta_wifi_pass) {
                 btn_save_wifi_cb(NULL);
@@ -3933,13 +4547,13 @@ static void btn_diag_all_cb(lv_event_t * e)
 
 void GUI_Attendance_UpdateDeviceHeader(const char *name, const char *code)
 {
-    if (lbl_header_title) {
+    if (lbl_device_name_main) {
         if (name && name[0] != '\0') {
-            lv_label_set_text(lbl_header_title, name);
+            lv_label_set_text(lbl_device_name_main, name);
         } else if (code && code[0] != '\0') {
-            lv_label_set_text(lbl_header_title, code);
+            lv_label_set_text(lbl_device_name_main, code);
         } else {
-            lv_label_set_text(lbl_header_title, "ABSENSI RFID");
+            lv_label_set_text(lbl_device_name_main, "ABSENSI RFID");
         }
     }
 }
@@ -4078,6 +4692,11 @@ void GUI_Attendance_RefreshInfoTab(void)
 
     /* Perbarui label dengan data yang saat ini ada */
     GUI_Attendance_UpdateWifiInfo(&g_wifi_info);
+    if (lbl_info_api_info) {
+        lv_label_set_text_fmt(lbl_info_api_info, "- API: %s [%s]",
+                              g_app_settings.api_url[0] ? g_app_settings.api_url : DEFAULT_API_BASE_URL,
+                              (g_wifi_connected && g_api_ok) ? "OK" : "ERR");
+    }
 }
 
 /* ========================================================================== */
@@ -4290,8 +4909,11 @@ void GUI_Attendance_ShowOTAModal(bool show, const char *ssid, const char *pass, 
         }
         lv_screen_load(screen_ota);
     } else {
-        if (screen_admin) {
-            lv_screen_load(screen_admin);
+        if (s_ota_return_screen) {
+            lv_screen_load(s_ota_return_screen);
+            s_ota_return_screen = NULL;
+        } else if (screen_super_admin) {
+            lv_screen_load(screen_super_admin);
         } else if (screen_main) {
             lv_screen_load(screen_main);
         }

@@ -20,6 +20,7 @@
 #include "nvs_flash.h"
 #include <stdio.h>
 #include <string.h>
+#include <ctype.h>
 #include <time.h>
 #include "esp_netif_sntp.h"
 #include "esp_task_wdt.h"
@@ -33,10 +34,8 @@
 /* WIFI AND API CONFIGURATION - CHANGE THESE! */
 #define WIFI_SSID "YOUR_WIFI_SSID"
 #define WIFI_PASS "YOUR_WIFI_PASSWORD"
+#define DEFAULT_API_BASE_URL "https://device.dsalute.id/api/v1"
 #define API_TEST_URL "http://192.168.137.1:3000/api/test"
-#define API_TIME_URL "https://device.dsalute.id/api/v1/time.php"
-#define API_TRANSACTIONS_URL "https://device.dsalute.id/api/v1/transactions.php"
-#define API_REGISTER_URL "https://device.dsalute.id/api/v1/register.php"
 #define API_KEY "dev_8dfa3625a4593e78de6c02e7b03b1daf7f3b13ba9cae2d81"
 
 #define BOOT_BUTTON_GPIO GPIO_NUM_9
@@ -96,6 +95,7 @@ static SemaphoreHandle_t button_sem;
 static EventGroupHandle_t s_wifi_event_group;
 #define WIFI_CONNECTED_BIT BIT0
 static SemaphoreHandle_t sync_time_sem;
+static SemaphoreHandle_t api_check_sem;
 static cJSON *s_bulk_transactions_array = NULL;
 
 static void set_led_color(uint8_t r, uint8_t g, uint8_t b) {
@@ -125,6 +125,9 @@ static void configure_led(void) {
 static char s_device_code[32] = "GATE-001";
 static char s_device_name[32] = "Gate Utama";
 static char s_api_key[64] = API_KEY;
+static char s_api_base_url[96] = DEFAULT_API_BASE_URL;
+static volatile bool s_api_ok = false;
+static bool s_api_status_sent = false;
 static bool s_wifi_connected_prev = false;
 static int s_wifi_retry_count = 0;
 static esp_netif_t *s_sta_netif = NULL;
@@ -196,6 +199,174 @@ static float get_esp32_temperature(void) {
     temperature_sensor_get_celsius(s_temp_sensor, &tsens_out);
   }
   return tsens_out;
+}
+
+static void normalize_api_base_url(const char *input, char *out, size_t out_size) {
+  if (!out || out_size == 0) return;
+  if (!input) {
+    strncpy(out, DEFAULT_API_BASE_URL, out_size - 1);
+    out[out_size - 1] = '\0';
+    return;
+  }
+  while (*input == ' ' || *input == '\t') input++;
+  strncpy(out, input, out_size - 1);
+  out[out_size - 1] = '\0';
+
+  size_t len = strlen(out);
+  while (len > 0 && (out[len - 1] == '\r' || out[len - 1] == '\n' ||
+                     out[len - 1] == ' ' || out[len - 1] == '\t' ||
+                     out[len - 1] == '/')) {
+    out[--len] = '\0';
+  }
+
+  /* Jika user menempelkan URL endpoint lengkap, potong nama file .php-nya */
+  const char *suffixes[] = {"/transactions.php", "/time.php", "/register.php", "/health.php"};
+  for (size_t i = 0; i < sizeof(suffixes) / sizeof(suffixes[0]); i++) {
+    size_t slen = strlen(suffixes[i]);
+    if (len > slen && strcasecmp(out + len - slen, suffixes[i]) == 0) {
+      out[len - slen] = '\0';
+      len -= slen;
+      break;
+    }
+  }
+
+  if (len == 0 || (strncmp(out, "http://", 7) != 0 && strncmp(out, "https://", 8) != 0)) {
+    strncpy(out, DEFAULT_API_BASE_URL, out_size - 1);
+    out[out_size - 1] = '\0';
+  }
+}
+
+static void build_api_url(const char *endpoint, char *out, size_t out_size) {
+  snprintf(out, out_size, "%s/%s", s_api_base_url, endpoint);
+}
+
+static esp_http_client_handle_t init_api_http_client(const char *url,
+                                                     esp_http_client_event_handle_cb cb,
+                                                     int timeout_ms) {
+  esp_http_client_config_t config = {
+      .url = url,
+      .event_handler = cb,
+      .timeout_ms = timeout_ms,
+  };
+  if (strncmp(url, "https://", 8) == 0) {
+    if (strstr(url, "device.dsalute.id") != NULL) {
+      config.cert_pem = cloudflare_ca_pem;
+    } else {
+      config.crt_bundle_attach = esp_crt_bundle_attach;
+    }
+  }
+  return esp_http_client_init(&config);
+}
+
+static const char *strcasestr_local(const char *haystack, const char *needle) {
+  if (!haystack || !needle || !*needle) return haystack;
+  size_t nlen = strlen(needle);
+  for (; *haystack; haystack++) {
+    size_t i = 0;
+    while (i < nlen && haystack[i] &&
+           tolower((unsigned char)haystack[i]) == tolower((unsigned char)needle[i])) {
+      i++;
+    }
+    if (i == nlen) return haystack;
+  }
+  return NULL;
+}
+
+static bool is_user_not_found_reason(const char *reason) {
+  if (!reason || strlen(reason) == 0) return false;
+  return (strcasestr_local(reason, "belum terdaftar") != NULL ||
+          strcasestr_local(reason, "tidak terdaftar") != NULL ||
+          strcasestr_local(reason, "tidak ditemukan") != NULL ||
+          strcasestr_local(reason, "not found") != NULL ||
+          strcasestr_local(reason, "not registered") != NULL ||
+          strcasestr_local(reason, "unregistered") != NULL ||
+          strcasestr_local(reason, "unknown user") != NULL ||
+          strcasestr_local(reason, "unknown card") != NULL ||
+          strcasestr_local(reason, "unknown employee") != NULL ||
+          strcasestr_local(reason, "dihapus") != NULL ||
+          strcasestr_local(reason, "deleted") != NULL ||
+          strcasestr_local(reason, "nonaktif") != NULL ||
+          strcasestr_local(reason, "inactive") != NULL ||
+          strcasestr_local(reason, "tenant") != NULL);
+}
+
+static void set_api_status_and_notify(bool ok, bool force_send) {
+  bool changed = (!s_api_status_sent || s_api_ok != ok);
+  s_api_ok = ok;
+  s_api_status_sent = true;
+  if (changed || force_send) {
+    uart_send_and_log(ok ? "API:OK\n" : "API:FAIL\n");
+  }
+}
+
+static char health_response_buffer[256];
+static int health_response_len = 0;
+
+static esp_err_t _http_health_event_handler(esp_http_client_event_t *evt) {
+  if (evt->event_id == HTTP_EVENT_ON_DATA) {
+    if (health_response_len + evt->data_len < (int)sizeof(health_response_buffer) - 1) {
+      memcpy(health_response_buffer + health_response_len, evt->data, evt->data_len);
+      health_response_len += evt->data_len;
+      health_response_buffer[health_response_len] = '\0';
+    }
+  }
+  return ESP_OK;
+}
+
+static bool check_api_health(bool notify_detail) {
+  EventBits_t bits = s_wifi_event_group ? xEventGroupGetBits(s_wifi_event_group) : 0;
+  if ((bits & WIFI_CONNECTED_BIT) == 0 || s_is_ap_mode) {
+    set_api_status_and_notify(false, notify_detail);
+    if (notify_detail) {
+      uart_send_and_log("API_CHECK:FAIL|Wi-Fi Belum Terhubung\n");
+    }
+    return false;
+  }
+
+  char url[128];
+  build_api_url("health.php", url, sizeof(url));
+  health_response_len = 0;
+  memset(health_response_buffer, 0, sizeof(health_response_buffer));
+
+  esp_http_client_handle_t client = init_api_http_client(url, _http_health_event_handler, 5000);
+  if (!client) {
+    set_api_status_and_notify(false, notify_detail);
+    if (notify_detail) {
+      uart_send_and_log("API_CHECK:FAIL|Init HTTP Gagal\n");
+    }
+    return false;
+  }
+  esp_http_client_set_method(client, HTTP_METHOD_GET);
+  esp_http_client_set_header(client, "X-API-Key", s_api_key);
+
+  esp_err_t err = esp_http_client_perform(client);
+  bool ok = false;
+  int status_code = 0;
+  if (err == ESP_OK) {
+    status_code = esp_http_client_get_status_code(client);
+    ESP_LOGI(TAG, "API Health (%s) HTTP %d", url, status_code);
+    if (status_code >= 200 && status_code < 300) {
+      ok = true;
+    }
+  } else {
+    ESP_LOGW(TAG, "API Health (%s) failed: %s", url, esp_err_to_name(err));
+  }
+  esp_http_client_cleanup(client);
+
+  set_api_status_and_notify(ok, notify_detail);
+  if (notify_detail) {
+    char msg[96];
+    if (ok) {
+      snprintf(msg, sizeof(msg), "API_CHECK:OK|Server Merespons (HTTP %d)\n", status_code);
+    } else if (err == ESP_OK) {
+      snprintf(msg, sizeof(msg), "API_CHECK:FAIL|HTTP %d\n", status_code);
+    } else {
+      snprintf(msg, sizeof(msg), "API_CHECK:FAIL|%s\n", esp_err_to_name(err));
+    }
+    vTaskDelay(pdMS_TO_TICKS(30));
+    uart_send_and_log(msg);
+  }
+  return ok;
 }
 
 static void send_wifi_status_info(void) {
@@ -274,6 +445,8 @@ static void event_handler(void *arg, esp_event_base_t event_base,
     if (s_wifi_connected_prev || s_wifi_retry_count == 1) {
       s_wifi_connected_prev = false;
       uart_send_and_log("WIFI:FAIL\n");
+      vTaskDelay(pdMS_TO_TICKS(40));
+      set_api_status_and_notify(false, true);
       vTaskDelay(pdMS_TO_TICKS(50));
       send_wifi_status_info();
     }
@@ -311,6 +484,9 @@ static void event_handler(void *arg, esp_event_base_t event_base,
     uart_send_and_log("WIFI:OK\n");
     vTaskDelay(pdMS_TO_TICKS(50));
     send_wifi_status_info();
+    if (api_check_sem) {
+      xSemaphoreGive(api_check_sem);
+    }
   }
 }
 
@@ -350,6 +526,12 @@ void wifi_init_sta(void) {
       len = sizeof(s_api_key);
       if (nvs_get_str(my_handle, "api_key", s_api_key, &len) == ESP_OK && strlen(s_api_key) > 0) {
           ESP_LOGI(TAG, "Loaded API Key from NVS: %s", s_api_key);
+      }
+      char loaded_api[96] = {0};
+      len = sizeof(loaded_api);
+      if (nvs_get_str(my_handle, "api_url", loaded_api, &len) == ESP_OK && strlen(loaded_api) > 0) {
+          normalize_api_base_url(loaded_api, s_api_base_url, sizeof(s_api_base_url));
+          ESP_LOGI(TAG, "Loaded API Base URL from NVS: %s", s_api_base_url);
       }
       nvs_close(my_handle);
   }
@@ -902,7 +1084,8 @@ static const char ota_html_page[] =
 "<h4 style=\"font-size:12px;color:var(--cyan);margin-bottom:8px;\">Identitas Mesin</h4>"
 "<div class=\"form-group\"><label>Kode Perangkat:</label><input type=\"text\" class=\"form-control\" id=\"cfg-code\"></div>"
 "<div class=\"form-group\"><label>Nama Perangkat:</label><input type=\"text\" class=\"form-control\" id=\"cfg-name\"></div>"
-"<div class=\"form-group\"><label>PIN Admin (6 digit):</label><input type=\"password\" class=\"form-control\" id=\"cfg-pin\" maxlength=\"6\"></div>"
+"<div class=\"form-group\"><label>PIN Device (min 4 digit):</label><input type=\"password\" class=\"form-control\" id=\"cfg-pin\" maxlength=\"8\"></div>"
+"<div class=\"form-group\"><label>Base URL API Server:</label><input type=\"text\" class=\"form-control\" id=\"cfg-api-url\" placeholder=\"https://device.dsalute.id/api/v1\"></div>"
 "</div>"
 "<div>"
 "<h4 style=\"font-size:12px;color:var(--cyan);margin-bottom:8px;\">Jaringan & Sinkronisasi</h4>"
@@ -1071,6 +1254,7 @@ static const char ota_html_page[] =
 "    document.getElementById('cfg-code').value=d.dev_code||'';"
 "    document.getElementById('cfg-name').value=d.dev_name||'';"
 "    document.getElementById('cfg-pin').value=d.admin_pin||'';"
+"    document.getElementById('cfg-api-url').value=d.api_url||'https://device.dsalute.id/api/v1';"
 "    document.getElementById('cfg-ssid').value=d.wifi_ssid||'';"
 "    document.getElementById('cfg-pass').value=d.wifi_pass||'';"
 "    document.getElementById('cfg-sync').value=d.sync_mode!==undefined?d.sync_mode:0;"
@@ -1086,6 +1270,7 @@ static const char ota_html_page[] =
 "    dev_code:document.getElementById('cfg-code').value,"
 "    dev_name:document.getElementById('cfg-name').value,"
 "    admin_pin:document.getElementById('cfg-pin').value,"
+"    api_url:document.getElementById('cfg-api-url').value,"
 "    wifi_ssid:document.getElementById('cfg-ssid').value,"
 "    wifi_pass:document.getElementById('cfg-pass').value,"
 "    sync_mode:parseInt(document.getElementById('cfg-sync').value),"
@@ -1414,14 +1599,16 @@ static esp_err_t dashboard_api_settings_get_handler(httpd_req_t *req) {
         }
     }
 
-    char json[512];
+    char json[640];
     snprintf(json, sizeof(json),
         "{\"dev_code\":\"%s\",\"dev_name\":\"%s\",\"admin_pin\":\"%s\","
+        "\"api_url\":\"%s\",\"api_ok\":%s,"
         "\"wifi_ssid\":\"%s\",\"wifi_pass\":\"%s\","
         "\"sync_mode\":%d,\"sync_interval\":%d,\"antipassback\":%d,"
         "\"brightness\":%d,\"sleep_timeout\":%d,\"theme\":%d,\"rotation\":%d,"
         "\"lpcd_delta\":%d,\"lpcd_interval\":%d}",
-        code, name, pin, saved_ssid, saved_pass,
+        code, name, pin, s_api_base_url, s_api_ok ? "true" : "false",
+        saved_ssid, saved_pass,
         sync, sync_int, apb, bright, sleep, theme, rot, lpcd_d, lpcd_i);
 
     httpd_resp_set_type(req, "application/json");
@@ -1447,6 +1634,7 @@ static esp_err_t dashboard_api_settings_post_handler(httpd_req_t *req) {
     cJSON *c_code = cJSON_GetObjectItem(root, "dev_code");
     cJSON *c_name = cJSON_GetObjectItem(root, "dev_name");
     cJSON *c_pin  = cJSON_GetObjectItem(root, "admin_pin");
+    cJSON *c_api  = cJSON_GetObjectItem(root, "api_url");
     cJSON *c_ssid = cJSON_GetObjectItem(root, "wifi_ssid");
     cJSON *c_pass = cJSON_GetObjectItem(root, "wifi_pass");
     cJSON *c_sync = cJSON_GetObjectItem(root, "sync_mode");
@@ -1458,6 +1646,18 @@ static esp_err_t dashboard_api_settings_post_handler(httpd_req_t *req) {
     cJSON *c_rot  = cJSON_GetObjectItem(root, "rotation");
     cJSON *c_lp_d = cJSON_GetObjectItem(root, "lpcd_delta");
     cJSON *c_lp_i = cJSON_GetObjectItem(root, "lpcd_interval");
+
+    bool api_updated = false;
+    if (c_api && cJSON_IsString(c_api) && strlen(c_api->valuestring) > 0) {
+        normalize_api_base_url(c_api->valuestring, s_api_base_url, sizeof(s_api_base_url));
+        nvs_handle_t my_handle;
+        if (nvs_open("storage", NVS_READWRITE, &my_handle) == ESP_OK) {
+            nvs_set_str(my_handle, "api_url", s_api_base_url);
+            nvs_commit(my_handle);
+            nvs_close(my_handle);
+        }
+        api_updated = true;
+    }
 
     if (c_ssid && cJSON_IsString(c_ssid) && strlen(c_ssid->valuestring) > 0) {
         nvs_handle_t my_handle;
@@ -1476,7 +1676,7 @@ static esp_err_t dashboard_api_settings_post_handler(httpd_req_t *req) {
         "CMD:SET_ALL_CONFIG:DEV_CODE=%s|DEV_NAME=%s|PIN=%s|SYNC=%d|INT=%d|APB=%d|BRIGHT=%d|SLEEP=%d|THEME=%d|ROT=%d|LPCD_D=%d|LPCD_I=%d\n",
         (c_code && cJSON_IsString(c_code)) ? c_code->valuestring : s_device_code,
         (c_name && cJSON_IsString(c_name)) ? c_name->valuestring : s_device_name,
-        (c_pin && cJSON_IsString(c_pin)) ? c_pin->valuestring : "123456",
+        (c_pin && cJSON_IsString(c_pin)) ? c_pin->valuestring : "1234",
         (c_sync && cJSON_IsNumber(c_sync)) ? c_sync->valueint : 0,
         (c_int && cJSON_IsNumber(c_int)) ? c_int->valueint : 15,
         (c_apb && cJSON_IsNumber(c_apb)) ? c_apb->valueint : 60,
@@ -1495,6 +1695,12 @@ static esp_err_t dashboard_api_settings_post_handler(httpd_req_t *req) {
     uart_send_and_log(cmd);
     if (s_stm_config_saved_sem) {
         xSemaphoreTake(s_stm_config_saved_sem, pdMS_TO_TICKS(1000));
+    }
+    if (api_updated) {
+        vTaskDelay(pdMS_TO_TICKS(80));
+        char api_sync_cmd[128];
+        snprintf(api_sync_cmd, sizeof(api_sync_cmd), "API_URL_SYNC:%s\n", s_api_base_url);
+        uart_send_and_log(api_sync_cmd);
     }
 
     const char *resp = "{\"success\":true,\"message\":\"Semua pengaturan berhasil disimpan ke Flash Sector 11!\"}";
@@ -1993,14 +2199,11 @@ static void send_api_request(const char *identifier, const char *type) {
   api_response_len = 0;
   memset(api_response_buffer, 0, sizeof(api_response_buffer));
 
-  esp_http_client_config_t config = {
-      .url = API_TRANSACTIONS_URL,
-      .event_handler = _http_api_event_handler,
-      .cert_pem = cloudflare_ca_pem,
-  };
-  esp_http_client_handle_t client = esp_http_client_init(&config);
+  char api_url[128];
+  build_api_url("transactions.php", api_url, sizeof(api_url));
+  esp_http_client_handle_t client = init_api_http_client(api_url, _http_api_event_handler, 8000);
   esp_http_client_set_method(client, HTTP_METHOD_POST);
-  esp_http_client_set_header(client, "X-API-Key", API_KEY);
+  esp_http_client_set_header(client, "X-API-Key", s_api_key);
   esp_http_client_set_header(client, "Content-Type", "application/json");
   esp_http_client_set_post_field(client, post_data, strlen(post_data));
 
@@ -2011,6 +2214,7 @@ static void send_api_request(const char *identifier, const char *type) {
   if (err == ESP_OK) {
     int status_code = esp_http_client_get_status_code(client);
     ESP_LOGI(TAG, "HTTP Status = %d", status_code);
+    set_api_status_and_notify(status_code >= 200 && status_code < 500, false);
 
     cJSON *response_json = cJSON_Parse(api_response_buffer);
     if (response_json != NULL) {
@@ -2049,11 +2253,23 @@ static void send_api_request(const char *identifier, const char *type) {
            } else {
              /* Kartu tercatat di server tapi belum di-mapping ke Karyawan */
              set_led_color(20, 0, 0); // Dim Red (Failed)
+             if (identifier && strlen(identifier) > 0) {
+               char del_u[64];
+               snprintf(del_u, sizeof(del_u), "USER_DEL:%s\n", identifier);
+               uart_send_and_log(del_u);
+               vTaskDelay(pdMS_TO_TICKS(80));
+             }
              uart_send_and_log("DENIED:Belum Terdaftar\n");
            }
         } else {
            /* Kartu tidak memiliki objek data karyawan */
            set_led_color(20, 0, 0); // Dim Red (Failed)
+           if (identifier && strlen(identifier) > 0) {
+             char del_u[64];
+             snprintf(del_u, sizeof(del_u), "USER_DEL:%s\n", identifier);
+             uart_send_and_log(del_u);
+             vTaskDelay(pdMS_TO_TICKS(80));
+           }
            uart_send_and_log("DENIED:Belum Terdaftar\n");
         }
       } else {
@@ -2074,6 +2290,12 @@ static void send_api_request(const char *identifier, const char *type) {
              strncpy(rej_reason, msg_obj->valuestring, sizeof(rej_reason) - 1);
            }
         }
+        if (identifier && strlen(identifier) > 0 && is_user_not_found_reason(rej_reason)) {
+          char del_u[64];
+          snprintf(del_u, sizeof(del_u), "USER_DEL:%s\n", identifier);
+          uart_send_and_log(del_u);
+          vTaskDelay(pdMS_TO_TICKS(80));
+        }
         char msg[96];
         snprintf(msg, sizeof(msg), "DENIED:%s\n", rej_reason);
         uart_send_and_log(msg);
@@ -2085,6 +2307,7 @@ static void send_api_request(const char *identifier, const char *type) {
     }
   } else {
     ESP_LOGE(TAG, "HTTP request failed: %s", esp_err_to_name(err));
+    set_api_status_and_notify(false, false);
     set_led_color(20, 0, 0); // Dim Red (Failed)
     uart_send_and_log("DENIED:Koneksi Gagal\n");
   }
@@ -2121,12 +2344,9 @@ static void send_custom_api_request(const char *trans_uid, const char *timestamp
   api_response_len = 0;
   memset(api_response_buffer, 0, sizeof(api_response_buffer));
 
-  esp_http_client_config_t config = {
-      .url = API_TRANSACTIONS_URL,
-      .event_handler = _http_api_event_handler,
-      .cert_pem = cloudflare_ca_pem,
-  };
-  esp_http_client_handle_t client = esp_http_client_init(&config);
+  char api_url[128];
+  build_api_url("transactions.php", api_url, sizeof(api_url));
+  esp_http_client_handle_t client = init_api_http_client(api_url, _http_api_event_handler, 8000);
   esp_http_client_set_method(client, HTTP_METHOD_POST);
   esp_http_client_set_header(client, "X-API-Key", s_api_key);
   esp_http_client_set_header(client, "Content-Type", "application/json");
@@ -2139,6 +2359,7 @@ static void send_custom_api_request(const char *trans_uid, const char *timestamp
   if (err == ESP_OK) {
     int status_code = esp_http_client_get_status_code(client);
     ESP_LOGI(TAG, "Custom HTTP Status = %d", status_code);
+    set_api_status_and_notify(status_code >= 200 && status_code < 500, false);
 
     cJSON *response_json = cJSON_Parse(api_response_buffer);
     if (response_json != NULL) {
@@ -2177,8 +2398,20 @@ static void send_custom_api_request(const char *trans_uid, const char *timestamp
                       name_str, pos_str);
              uart_send_and_log(msg);
            } else {
-             /* Kartu belum di-mapping ke karyawan */
+             /* Kartu belum di-mapping ke karyawan / dihapus di server */
              set_led_color(20, 0, 0); // Red
+             if (identifier && strlen(identifier) > 0) {
+               char del_u[64];
+               snprintf(del_u, sizeof(del_u), "USER_DEL:%s\n", identifier);
+               uart_send_and_log(del_u);
+               vTaskDelay(pdMS_TO_TICKS(90));
+             }
+             if (trans_uid && strlen(trans_uid) > 0) {
+               char del_t[96];
+               snprintf(del_t, sizeof(del_t), "TXN_DEL:%s\n", trans_uid);
+               uart_send_and_log(del_t);
+               vTaskDelay(pdMS_TO_TICKS(80));
+             }
              char err_msg[96];
              snprintf(err_msg, sizeof(err_msg), "TXN_ERR:%s|Belum Terdaftar\n", trans_uid);
              uart_send_and_log(err_msg);
@@ -2186,6 +2419,18 @@ static void send_custom_api_request(const char *trans_uid, const char *timestamp
         } else {
            /* Tidak ada objek attendance_result */
            set_led_color(20, 0, 0); // Red
+           if (identifier && strlen(identifier) > 0) {
+             char del_u[64];
+             snprintf(del_u, sizeof(del_u), "USER_DEL:%s\n", identifier);
+             uart_send_and_log(del_u);
+             vTaskDelay(pdMS_TO_TICKS(90));
+           }
+           if (trans_uid && strlen(trans_uid) > 0) {
+             char del_t[96];
+             snprintf(del_t, sizeof(del_t), "TXN_DEL:%s\n", trans_uid);
+             uart_send_and_log(del_t);
+             vTaskDelay(pdMS_TO_TICKS(80));
+           }
            char err_msg[96];
            snprintf(err_msg, sizeof(err_msg), "TXN_ERR:%s|Belum Terdaftar\n", trans_uid);
            uart_send_and_log(err_msg);
@@ -2198,6 +2443,8 @@ static void send_custom_api_request(const char *trans_uid, const char *timestamp
            cJSON *item = cJSON_GetArrayItem(rejected, 0);
            if (item) {
              cJSON *reason = cJSON_GetObjectItem(item, "reason");
+             if (!reason) reason = cJSON_GetObjectItem(item, "message");
+             if (!reason) reason = cJSON_GetObjectItem(item, "display_message");
              if (reason && reason->valuestring) {
                strncpy(rej_reason, reason->valuestring, sizeof(rej_reason) - 1);
              }
@@ -2207,6 +2454,21 @@ static void send_custom_api_request(const char *trans_uid, const char *timestamp
            if (msg_obj && msg_obj->valuestring) {
              strncpy(rej_reason, msg_obj->valuestring, sizeof(rej_reason) - 1);
            }
+        }
+        /* Jika user tidak ditemukan (dihapus atau dipindah ke tenant lain), hapus dari MicroSD USERS.CSV */
+        if (is_user_not_found_reason(rej_reason)) {
+          if (identifier && strlen(identifier) > 0) {
+            char del_u[64];
+            snprintf(del_u, sizeof(del_u), "USER_DEL:%s\n", identifier);
+            uart_send_and_log(del_u);
+            vTaskDelay(pdMS_TO_TICKS(90));
+          }
+          if (trans_uid && strlen(trans_uid) > 0) {
+            char del_t[96];
+            snprintf(del_t, sizeof(del_t), "TXN_DEL:%s\n", trans_uid);
+            uart_send_and_log(del_t);
+            vTaskDelay(pdMS_TO_TICKS(80));
+          }
         }
         char err_msg[96];
         snprintf(err_msg, sizeof(err_msg), "TXN_ERR:%s|%s\n", trans_uid, rej_reason);
@@ -2219,6 +2481,7 @@ static void send_custom_api_request(const char *trans_uid, const char *timestamp
     }
   } else {
     ESP_LOGE(TAG, "HTTP request failed: %s", esp_err_to_name(err));
+    set_api_status_and_notify(false, false);
     set_led_color(20, 0, 0);
     char err_msg[96];
     snprintf(err_msg, sizeof(err_msg), "TXN_ERR:%s|Koneksi Gagal\n", trans_uid);
@@ -2245,6 +2508,33 @@ static void send_bulk_api_request(cJSON *arr) {
   ESP_LOGI(TAG, "Sending Bulk request with %d items...", count);
   set_led_color(20, 20, 0); // Yellow
 
+  /* Simpan mapping (transaction_uid, identifier) dari batch agar saat server
+     mengembalikan item rejected[] kita tahu UID kartu yang harus dihapus dari USERS.CSV */
+  typedef struct {
+    char txn_uid[64];
+    char ident[28];
+  } bulk_map_entry_t;
+
+  bulk_map_entry_t *batch_map = NULL;
+  if (count > 0 && count <= 60) {
+    batch_map = (bulk_map_entry_t *)calloc((size_t)count, sizeof(bulk_map_entry_t));
+    if (batch_map) {
+      for (int i = 0; i < count; i++) {
+        cJSON *it = cJSON_GetArrayItem(arr, i);
+        if (it) {
+          cJSON *tu = cJSON_GetObjectItem(it, "transaction_uid");
+          cJSON *id = cJSON_GetObjectItem(it, "identifier");
+          if (tu && cJSON_IsString(tu)) {
+            strncpy(batch_map[i].txn_uid, tu->valuestring, sizeof(batch_map[i].txn_uid) - 1);
+          }
+          if (id && cJSON_IsString(id)) {
+            strncpy(batch_map[i].ident, id->valuestring, sizeof(batch_map[i].ident) - 1);
+          }
+        }
+      }
+    }
+  }
+
   cJSON *root = cJSON_CreateObject();
   cJSON_AddItemToObject(root, "transactions", arr);
   char *post_data = cJSON_PrintUnformatted(root);
@@ -2253,13 +2543,9 @@ static void send_bulk_api_request(cJSON *arr) {
   api_response_len = 0;
   memset(api_response_buffer, 0, sizeof(api_response_buffer));
 
-  esp_http_client_config_t config = {
-      .url = API_TRANSACTIONS_URL,
-      .event_handler = _http_api_event_handler,
-      .cert_pem = cloudflare_ca_pem,
-      .timeout_ms = 10000,
-  };
-  esp_http_client_handle_t client = esp_http_client_init(&config);
+  char api_url[128];
+  build_api_url("transactions.php", api_url, sizeof(api_url));
+  esp_http_client_handle_t client = init_api_http_client(api_url, _http_api_event_handler, 10000);
   esp_http_client_set_method(client, HTTP_METHOD_POST);
   esp_http_client_set_header(client, "X-API-Key", s_api_key);
   esp_http_client_set_header(client, "Content-Type", "application/json");
@@ -2271,16 +2557,19 @@ static void send_bulk_api_request(cJSON *arr) {
 
   int accepted_count = 0;
   int rejected_count = 0;
+  int per_item_handled = 0;
 
   if (err == ESP_OK) {
     int status_code = esp_http_client_get_status_code(client);
     ESP_LOGI(TAG, "Bulk HTTP Status = %d, Resp: %s", status_code, api_response_buffer);
+    set_api_status_and_notify(status_code >= 200 && status_code < 500, false);
 
     if (status_code == 401) {
       set_led_color(20, 0, 0); // Red
       uart_send_and_log("BULK_ERR:API Key Belum Diaktifkan di Dashboard\n");
       esp_http_client_cleanup(client);
       free(post_data);
+      if (batch_map) free(batch_map);
       vTaskDelay(pdMS_TO_TICKS(500));
       set_led_color(0, 0, 8);
       return;
@@ -2310,6 +2599,120 @@ static void send_bulk_api_request(cJSON *arr) {
         rejected_count = cJSON_GetArraySize(rej_arr);
       }
 
+      /* 1. Hapus antrean PENDING.CSV per transaction_uid untuk item yang accepted */
+      if (acc_arr && cJSON_IsArray(acc_arr)) {
+        int acc_sz = cJSON_GetArraySize(acc_arr);
+        for (int i = 0; i < acc_sz; i++) {
+          esp_task_wdt_reset();
+          cJSON *it = cJSON_GetArrayItem(acc_arr, i);
+          if (!it) continue;
+          cJSON *del_local = cJSON_GetObjectItem(it, "delete_local");
+          if (del_local && cJSON_IsFalse(del_local)) {
+            continue;
+          }
+          const char *t_uid = NULL;
+          if (cJSON_IsString(it)) {
+            t_uid = it->valuestring;
+          } else {
+            cJSON *tu = cJSON_GetObjectItem(it, "transaction_uid");
+            if (tu && cJSON_IsString(tu)) t_uid = tu->valuestring;
+          }
+          if (t_uid && strlen(t_uid) > 0) {
+            char del_msg[96];
+            snprintf(del_msg, sizeof(del_msg), "TXN_DEL:%s\n", t_uid);
+            uart_send_and_log(del_msg);
+            per_item_handled = 1;
+            vTaskDelay(pdMS_TO_TICKS(80));
+          }
+        }
+      }
+
+      /* 2. Proses item rejected[]: jika user tidak ditemukan / dihapus / pindah tenant,
+            hapus user dari USERS.CSV MicroSD (log absensi sukses tetap dipertahankan!) */
+      if (rej_arr && cJSON_IsArray(rej_arr)) {
+        int rej_sz = cJSON_GetArraySize(rej_arr);
+        char sent_del_uids[16][28];
+        int sent_del_cnt = 0;
+
+        for (int i = 0; i < rej_sz; i++) {
+          esp_task_wdt_reset();
+          cJSON *it = cJSON_GetArrayItem(rej_arr, i);
+          if (!it) continue;
+
+          const char *reason_str = NULL;
+          cJSON *r_obj = cJSON_GetObjectItem(it, "reason");
+          if (!r_obj) r_obj = cJSON_GetObjectItem(it, "message");
+          if (!r_obj) r_obj = cJSON_GetObjectItem(it, "display_message");
+          if (r_obj && cJSON_IsString(r_obj)) reason_str = r_obj->valuestring;
+
+          if (!is_user_not_found_reason(reason_str)) {
+            continue;
+          }
+
+          const char *t_uid = NULL;
+          const char *ident = NULL;
+          cJSON *tu_obj = cJSON_GetObjectItem(it, "transaction_uid");
+          cJSON *id_obj = cJSON_GetObjectItem(it, "identifier");
+          if (tu_obj && cJSON_IsString(tu_obj)) t_uid = tu_obj->valuestring;
+          if (id_obj && cJSON_IsString(id_obj)) ident = id_obj->valuestring;
+
+          /* Cocokkan dengan batch_map bila server hanya mengembalikan transaction_uid atau index */
+          if (batch_map) {
+            if ((!ident || strlen(ident) == 0) && t_uid && strlen(t_uid) > 0) {
+              for (int m = 0; m < count; m++) {
+                if (strcmp(batch_map[m].txn_uid, t_uid) == 0) {
+                  ident = batch_map[m].ident;
+                  break;
+                }
+              }
+            }
+            if ((!t_uid || strlen(t_uid) == 0) && ident && strlen(ident) > 0) {
+              for (int m = 0; m < count; m++) {
+                if (strcasecmp(batch_map[m].ident, ident) == 0) {
+                  t_uid = batch_map[m].txn_uid;
+                  break;
+                }
+              }
+            }
+            if ((!ident || strlen(ident) == 0) && rej_sz == count && i < count) {
+              ident = batch_map[i].ident;
+              if (!t_uid || strlen(t_uid) == 0) t_uid = batch_map[i].txn_uid;
+            }
+          }
+
+          /* Kirim perintah hapus user dari USERS.CSV (deduplikasi dalam 1 batch) */
+          if (ident && strlen(ident) > 0) {
+            bool already_sent = false;
+            for (int d = 0; d < sent_del_cnt; d++) {
+              if (strcasecmp(sent_del_uids[d], ident) == 0) {
+                already_sent = true;
+                break;
+              }
+            }
+            if (!already_sent) {
+              if (sent_del_cnt < 16) {
+                strncpy(sent_del_uids[sent_del_cnt], ident, sizeof(sent_del_uids[0]) - 1);
+                sent_del_uids[sent_del_cnt][sizeof(sent_del_uids[0]) - 1] = '\0';
+                sent_del_cnt++;
+              }
+              char del_u[64];
+              snprintf(del_u, sizeof(del_u), "USER_DEL:%s\n", ident);
+              uart_send_and_log(del_u);
+              vTaskDelay(pdMS_TO_TICKS(100));
+            }
+          }
+
+          /* Hapus transaksi yang ditolak permanen ini dari PENDING.CSV agar antrean tidak macet */
+          if (t_uid && strlen(t_uid) > 0) {
+            char del_t[96];
+            snprintf(del_t, sizeof(del_t), "TXN_DEL:%s\n", t_uid);
+            uart_send_and_log(del_t);
+            per_item_handled = 1;
+            vTaskDelay(pdMS_TO_TICKS(80));
+          }
+        }
+      }
+
       /* Fallback jika server mengembalikan HTTP 200 atau success:true tanpa counter eksplisit */
       if (accepted_count == 0 && rejected_count == 0) {
         if ((succ_item && cJSON_IsTrue(succ_item)) || (status_code >= 200 && status_code < 300)) {
@@ -2325,12 +2728,14 @@ static void send_bulk_api_request(cJSON *arr) {
     set_led_color(0, 20, 0); // Green
   } else {
     ESP_LOGE(TAG, "Bulk HTTP failed: %s", esp_err_to_name(err));
+    set_api_status_and_notify(false, false);
     set_led_color(20, 0, 0); // Red
     char err_buf[64];
     snprintf(err_buf, sizeof(err_buf), "BULK_ERR:Gagal Hubungi Server (%s)\n", esp_err_to_name(err));
     uart_send_and_log(err_buf);
     esp_http_client_cleanup(client);
     free(post_data);
+    if (batch_map) free(batch_map);
     vTaskDelay(pdMS_TO_TICKS(500));
     set_led_color(0, 0, 8);
     return;
@@ -2338,9 +2743,10 @@ static void send_bulk_api_request(cJSON *arr) {
 
   esp_http_client_cleanup(client);
   free(post_data);
+  if (batch_map) free(batch_map);
 
   char ack_msg[64];
-  snprintf(ack_msg, sizeof(ack_msg), "BULK_ACK:%d|%d\n", accepted_count, rejected_count);
+  snprintf(ack_msg, sizeof(ack_msg), "BULK_ACK:%d|%d|%d\n", accepted_count, rejected_count, per_item_handled);
   uart_send_and_log(ack_msg);
 
   vTaskDelay(pdMS_TO_TICKS(500));
@@ -2369,13 +2775,9 @@ static void send_register_device_request(const char *code, const char *name) {
   api_response_len = 0;
   memset(api_response_buffer, 0, sizeof(api_response_buffer));
 
-  esp_http_client_config_t config = {
-      .url = API_REGISTER_URL,
-      .event_handler = _http_api_event_handler,
-      .cert_pem = cloudflare_ca_pem,
-      .timeout_ms = 8000,
-  };
-  esp_http_client_handle_t client = esp_http_client_init(&config);
+  char api_url[128];
+  build_api_url("register.php", api_url, sizeof(api_url));
+  esp_http_client_handle_t client = init_api_http_client(api_url, _http_api_event_handler, 8000);
   esp_http_client_set_method(client, HTTP_METHOD_POST);
   esp_http_client_set_header(client, "Content-Type", "application/json");
   esp_http_client_set_post_field(client, post_data, strlen(post_data));
@@ -2387,6 +2789,7 @@ static void send_register_device_request(const char *code, const char *name) {
   if (err == ESP_OK) {
     int status_code = esp_http_client_get_status_code(client);
     ESP_LOGI(TAG, "Register HTTP Status = %d, Resp: %s", status_code, api_response_buffer);
+    set_api_status_and_notify(status_code >= 200 && status_code < 500, false);
     cJSON *resp_json = cJSON_Parse(api_response_buffer);
     if (resp_json != NULL) {
       cJSON *succ = cJSON_GetObjectItem(resp_json, "success");
@@ -2421,6 +2824,7 @@ static void send_register_device_request(const char *code, const char *name) {
     }
   } else {
     ESP_LOGE(TAG, "Register HTTP failed: %s", esp_err_to_name(err));
+    set_api_status_and_notify(false, false);
     set_led_color(20, 0, 0);
     char msg[96];
     snprintf(msg, sizeof(msg), "REG_ERR:Gagal Hubungi Server (%s)\n", esp_err_to_name(err));
@@ -2502,22 +2906,20 @@ static void sync_time_task(void *pvParameters) {
       esp_netif_sntp_deinit();
 
       /* 2. Jika SNTP gagal, coba server API */
-      if (!synced && strlen(API_TIME_URL) > 0) {
+      if (!synced && strlen(s_api_base_url) > 0) {
         ESP_LOGI(TAG, "Fetching time from server API...");
         time_response_len = 0;
         memset(time_response_buffer, 0, sizeof(time_response_buffer));
 
-        esp_http_client_config_t config = {
-            .url = API_TIME_URL,
-            .event_handler = _http_time_event_handler,
-            .cert_pem = cloudflare_ca_pem,
-        };
-        esp_http_client_handle_t client = esp_http_client_init(&config);
+        char time_url[128];
+        build_api_url("time.php", time_url, sizeof(time_url));
+        esp_http_client_handle_t client = init_api_http_client(time_url, _http_time_event_handler, 8000);
         esp_http_client_set_header(client, "X-API-Key", s_api_key);
 
         esp_err_t err = esp_http_client_perform(client);
         if (err == ESP_OK) {
           int status_code = esp_http_client_get_status_code(client);
+          set_api_status_and_notify(status_code >= 200 && status_code < 500, false);
           if (status_code >= 200 && status_code < 300) {
             char *time_start = strstr(time_response_buffer, "\"server_time\":\"");
             if (time_start) {
@@ -2540,6 +2942,7 @@ static void sync_time_task(void *pvParameters) {
             uart_send_and_log(err_msg);
           }
         } else {
+          set_api_status_and_notify(false, false);
           uart_send_and_log("TIME_ERR:CONN_FAIL\n");
         }
         esp_http_client_cleanup(client);
@@ -2553,6 +2956,19 @@ static void sync_time_task(void *pvParameters) {
       // Wait up to 1 hour before next sync, or until triggered
       xSemaphoreTake(sync_time_sem, pdMS_TO_TICKS(3600000));
     }
+  }
+}
+
+static void api_health_task(void *pvParameters) {
+  while (1) {
+    EventBits_t bits =
+        xEventGroupWaitBits(s_wifi_event_group, WIFI_CONNECTED_BIT, pdFALSE,
+                            pdFALSE, portMAX_DELAY);
+    if ((bits & WIFI_CONNECTED_BIT) != 0 && !s_is_ap_mode && !s_flashing_stm32_active) {
+      check_api_health(false);
+    }
+    /* Cek berkala setiap 60 detik atau segera bila api_check_sem dipicu */
+    xSemaphoreTake(api_check_sem, pdMS_TO_TICKS(60000));
   }
 }
 
@@ -2714,6 +3130,46 @@ static void uart_task(void *pvParameters) {
               } else {
                 xSemaphoreGive(sync_time_sem);
               }
+            } else if (strncmp(rfid_str, "CMD:SYNC_API_URL:", 17) == 0) {
+              char *p = rfid_str + 17;
+              char *nl = strpbrk(p, "\r\n");
+              if (nl) *nl = '\0';
+              if (strlen(p) > 0 && (strncmp(p, "http://", 7) == 0 || strncmp(p, "https://", 8) == 0)) {
+                normalize_api_base_url(p, s_api_base_url, sizeof(s_api_base_url));
+                nvs_handle_t my_handle;
+                if (nvs_open("storage", NVS_READWRITE, &my_handle) == ESP_OK) {
+                  nvs_set_str(my_handle, "api_url", s_api_base_url);
+                  nvs_commit(my_handle);
+                  nvs_close(my_handle);
+                }
+                ESP_LOGI(TAG, "API Base URL synced from STM32: %s", s_api_base_url);
+                if (api_check_sem) xSemaphoreGive(api_check_sem);
+              }
+            } else if (strncmp(rfid_str, "CMD:SET_API_URL:", 16) == 0) {
+              char *p = rfid_str + 16;
+              char *nl = strpbrk(p, "\r\n");
+              if (nl) *nl = '\0';
+              if (strlen(p) > 0 && (strncmp(p, "http://", 7) == 0 || strncmp(p, "https://", 8) == 0)) {
+                normalize_api_base_url(p, s_api_base_url, sizeof(s_api_base_url));
+                nvs_handle_t my_handle;
+                if (nvs_open("storage", NVS_READWRITE, &my_handle) == ESP_OK) {
+                  nvs_set_str(my_handle, "api_url", s_api_base_url);
+                  nvs_commit(my_handle);
+                  nvs_close(my_handle);
+                  ESP_LOGI(TAG, "API Base URL saved to NVS: %s", s_api_base_url);
+                }
+                uart_send_and_log("API_SAVED\n");
+                vTaskDelay(pdMS_TO_TICKS(40));
+                esp_task_wdt_reset();
+                check_api_health(true);
+                esp_task_wdt_reset();
+              } else {
+                uart_send_and_log("API_CHECK:FAIL|Format URL Tidak Valid\n");
+              }
+            } else if (strncmp(rfid_str, "CMD:CHECK_API", 13) == 0) {
+              esp_task_wdt_reset();
+              check_api_health(true);
+              esp_task_wdt_reset();
             } else if (strncmp(rfid_str, "CMD:GET_WIFI_STATUS", 19) == 0 ||
                        strncmp(rfid_str, "CHECK_WIFI", 10) == 0) {
               EventBits_t bits = xEventGroupGetBits(s_wifi_event_group);
@@ -2722,6 +3178,8 @@ static void uart_task(void *pvParameters) {
               } else {
                 uart_send_and_log("WIFI:FAIL\n");
               }
+              vTaskDelay(pdMS_TO_TICKS(40));
+              set_api_status_and_notify((bits & WIFI_CONNECTED_BIT) ? s_api_ok : false, true);
               vTaskDelay(pdMS_TO_TICKS(40));
               send_wifi_status_info();
             } else if (strncmp(rfid_str, "CMD:GET_WIFI_INFO", 17) == 0 ||
@@ -2736,6 +3194,15 @@ static void uart_task(void *pvParameters) {
               ESP_LOGW(TAG, "Soft reset requested by STM32 via UART. Restarting ESP32...");
               uart_send_and_log("ESP_REBOOTING\n");
               vTaskDelay(pdMS_TO_TICKS(150));
+              esp_restart();
+            } else if (strncmp(rfid_str, "CMD:RESET_ALL", 13) == 0) {
+              ESP_LOGW(TAG, "Full device reset (STM32 + ESP32) requested via UART...");
+              gpio_set_level(STM32_BOOT0_GPIO, 0);
+              gpio_set_direction(STM32_NRST_GPIO, GPIO_MODE_OUTPUT_OD);
+              gpio_set_level(STM32_NRST_GPIO, 0);
+              vTaskDelay(pdMS_TO_TICKS(100));
+              gpio_set_level(STM32_NRST_GPIO, 1); /* Release NRST (Hi-Z) */
+              vTaskDelay(pdMS_TO_TICKS(50));
               esp_restart();
             } else if (strncmp(rfid_str, "CMD:RESET_STM32", 15) == 0) {
               ESP_LOGW(TAG, "STM32 hardware reset requested via UART (NRST pulse)...");
@@ -2902,8 +3369,9 @@ void app_main(void) {
   // Initialize Button Semaphore
   button_sem = xSemaphoreCreateBinary();
   
-  // Initialize Sync Time Semaphore
+  // Initialize Sync Time & API Health Semaphores
   sync_time_sem = xSemaphoreCreateBinary();
+  api_check_sem = xSemaphoreCreateBinary();
 
   // Initialize Web Dashboard Semaphores
   s_stm_stats_sem = xSemaphoreCreateBinary();
@@ -2941,5 +3409,6 @@ void app_main(void) {
   xTaskCreate(button_task, "button_task", 4096, NULL, 5, NULL);
   xTaskCreate(uart_task, "uart_task", 4096, NULL, 5, NULL);
   xTaskCreate(sync_time_task, "sync_time", 4096, NULL, 4, NULL);
+  xTaskCreate(api_health_task, "api_health", 4096, NULL, 3, NULL);
 }
 

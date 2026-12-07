@@ -28,7 +28,9 @@ typedef enum {
     UI_EVENT_NTP_SYNCED,
     UI_EVENT_NTP_FAILED,
     UI_EVENT_BULK_SYNC_DONE,
-    UI_EVENT_DEVICE_REG_RESULT
+    UI_EVENT_DEVICE_REG_RESULT,
+    UI_EVENT_API_STATUS,
+    UI_EVENT_USER_DELETED
 } ui_event_type_t;
 
 typedef struct {
@@ -66,12 +68,13 @@ void GUI_Attendance_ProcessEvent(const ui_event_t *evt);
 void GUI_Attendance_UpdateClock(const RTC_TimeTypeDef *sTime, const RTC_DateTypeDef *sDate);
 
 /**
-  * @brief  Perbarui status badge peripheral (RFID, Wi-Fi, MicroSD) secara real-time
+  * @brief  Perbarui status badge peripheral (RFID, Wi-Fi, API, MicroSD) secara real-time
   * @param  rfid_ok Status hardware reader CLRC663
   * @param  wifi_ok Status koneksi Wi-Fi ESP32-C6
+  * @param  api_ok  Status konektivitas API Server
   * @param  sd_ok   Status filesystem MicroSD FatFS
   */
-void GUI_Attendance_UpdateBadges(bool rfid_ok, bool wifi_ok, bool sd_ok);
+void GUI_Attendance_UpdateBadges(bool rfid_ok, bool wifi_ok, bool api_ok, bool sd_ok);
 
 /**
   * @brief  Deteksi sentuhan tahan pojok layar (3 detik) untuk navigasi ke menu admin
@@ -143,7 +146,10 @@ void GUI_Attendance_SetAttendMode(attend_mode_t mode);
 #define SETTINGS_FLASH_SECTOR       FLASH_SECTOR_11
 #define SETTINGS_FLASH_ADDR         0x080E0000U
 #define SETTINGS_MAGIC              0xAA55F405U
-#define SETTINGS_VERSION            2
+#define SETTINGS_VERSION            3
+#define DEFAULT_API_BASE_URL        "https://device.dsalute.id/api/v1"
+#define DEFAULT_DEVICE_PIN          "1234"
+#define DEFAULT_SUPER_ADMIN_PIN     "2001"
 
 #define SYNC_MODE_REALTIME          0
 #define SYNC_MODE_10_MIN            1
@@ -153,7 +159,7 @@ void GUI_Attendance_SetAttendMode(attend_mode_t mode);
 
 typedef struct {
     uint32_t magic;              /* 0xAA55F405 (4 bytes) */
-    uint16_t version;            /* Version 2 (2 bytes) */
+    uint16_t version;            /* Version 3 (2 bytes) */
     uint16_t checksum;           /* Checksum (2 bytes) */
     uint8_t  brightness;         /* 10 - 100 (%) (1 byte) */
     uint8_t  theme_mode;         /* 1 = Dark Mode, 0 = Light Mode (1 byte) */
@@ -163,16 +169,20 @@ typedef struct {
     char     server_ip[16];      /* Server IP if needed (16 bytes) */
     char     device_code[24];    /* e.g. "GATE-001" (24 bytes) */
     char     device_name[32];    /* e.g. "Gate Utama" (32 bytes) */
-    char     admin_pin[10];      /* e.g. "1234" (10 bytes) */
+    char     admin_pin[10];      /* PIN Pengaturan Device, default "1234" (10 bytes) */
     uint8_t  sync_mode;          /* SYNC_MODE_REALTIME..SYNC_MODE_1_DAY (1 byte) */
     uint8_t  lpcd_delta;         /* LPCD threshold delta: 1 - 10 (default: 3) (1 byte) */
     uint16_t lpcd_interval_ms;   /* LPCD sleep interval: 150, 250, 300, 500 ms (default: 300) (2 bytes) */
     uint8_t  screen_rotation;    /* 0 = Normal (Port Bawah), 1 = Terbalik (Port Atas) (1 byte) */
-    uint16_t antipassback_sec;   /* Anti-passback cooldown: 0 (disabled), 15, 30, 60, 120, 300, 600s (2 bytes) */
-    uint8_t  reserved[55];       /* Padding to exactly 256 bytes total */
+    uint8_t  pad_align;          /* Alignment padding (1 byte) */
+    uint16_t antipassback_sec;   /* Anti-passback cooldown: 0..600s (2 bytes) */
+    char     super_admin_pin[10];/* PIN Super Admin, default "2001" (10 bytes) */
+    char     api_url[96];        /* Base URL API, default "https://device.dsalute.id/api/v1" (96 bytes) */
+    uint8_t  reserved[76];       /* Padding to exactly 384 bytes (4-byte aligned) */
 } app_settings_t;
 
 extern app_settings_t g_app_settings;
+extern volatile bool  g_api_ok;
 
 void App_Settings_Init(void);
 bool App_Settings_Load(app_settings_t *out_settings);
@@ -180,9 +190,10 @@ bool App_Settings_Save(const app_settings_t *in_settings);
 void App_Settings_ResetDefaults(app_settings_t *settings);
 uint32_t App_Settings_GetUniqueDeviceId32(void);
 
-/* Soft Reset Helpers (STM32 & ESP32) */
+/* Soft Reset Helpers (STM32, ESP32, & Full System Reset) */
 void Hardware_SoftResetSTM32(void);
 void Hardware_SoftResetESP32(void);
+void Hardware_ResetAll(void);
 
 /* Screen Rotation & OTA Modal Controls */
 void GUI_Attendance_SetScreenRotation(uint8_t rot);
@@ -231,8 +242,10 @@ void GUI_Attendance_SetBulkStatus(const char *msg, bool is_ok);
 uint32_t Storage_GetPendingCount(void);
 bool Storage_LookupEmployee(const char *uid_str, char *out_name, size_t name_len, char *out_pos, size_t pos_len);
 bool Storage_SaveEmployee(const char *uid_str, const char *emp_name, const char *emp_pos);
+bool Storage_DeleteEmployee(const char *uid_str);
 void Storage_WarmupCache(void);
 void Storage_TriggerBulkSync(void);
+void GUI_Attendance_UpdateApiStatus(bool api_ok, const char *detail_msg);
 
 /* ========================================================================== */
 /*                       HARDWARE DIAGNOSTIC TESTS                            */
